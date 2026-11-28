@@ -95,9 +95,21 @@ On a tiling compositor, make the scrcpy window floating so the 360×780 client s
 Hotkeys are global — they work regardless of which window has focus. The bot refuses to start, and
 stops itself, whenever the target window is not in the foreground.
 
-Fast mode matches a single red-icon template; Normal mode matches several and requires multiple
-templates to agree on a spot. Station search retries the same observation in Normal mode when
-Fast mode finds no usable world arrow, including when it sees only protected HUD icons.
+Fast mode starts with one red-icon template. It checks the other variants at unmatched red
+station badges on the same frame, even when a clear arrow is already visible. Normal mode
+requires multiple templates to agree on the location. Both modes check the glyph and its red
+surround. A faint profile exclamation also uses the avatar button beneath it. Before clicking a
+faint world target or a station recovered by the extra variants, the bot checks for a popup and
+verifies the target on a fresh capture.
+Station search also tries Normal mode when Fast finds only faint or protected world candidates.
+The stats reader recognizes a pulsing badge on the first eligible frame using the bright HUD
+button, arrow glyph and Normal template agreement. A fresh check precedes a pulse-triggered tap.
+
+After opening a station, the bot checks the panel as it appears. A moving Unlock control must
+settle before purchase. An Upgrade hold requires a visible Level header and a verified button.
+Open and Okay are distinguished by their lettering. MAX text uses the brightness of its panel.
+Borderline crate matches need visible lid slats and confirmation on a fresh capture before a tap.
+Crates and badges wait for an active station hold or stats burst to finish.
 
 Automatic mirror/environment recovery retains the current MAX-proven phase and discards old
 coordinates. Manual resume and process restart reacquire FIRST. Reconstructing an already-MAX

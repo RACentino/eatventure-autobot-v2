@@ -60,7 +60,8 @@ FLOW_REVISION = (
     "last-column-v3; tracked-last-reframe-v1; active-last-retry-v1; direct-economy-and-open-v2; "
     "bounded-station-retry-v1; hold-opportunities-and-frame-reuse-v1; vertical-endpoints-v1; "
     "station-panel-recheck-v1; two-empty-target-views-v1; single-station-endpoints-v1; "
-    "crash-only-launch-v1; active-localization-v2"
+    "crash-only-launch-v1; active-localization-v2; vision-fast-paths-v1; "
+    "verified-station-controls-and-crates-v1"
 )
 
 
@@ -385,9 +386,9 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
                 self._arm_resume("target lost foreground")
                 return False
 
-            dismissed, observed = self._dismiss_popup()
-            if dismissed:
-                return True  # a popup was closed this step; the handler runs on the next one
+            popup_handled, observed = self._dismiss_popup()
+            if popup_handled:
+                return True
 
             return self._run_state_handler(observed)
         except ObservationError as exc:

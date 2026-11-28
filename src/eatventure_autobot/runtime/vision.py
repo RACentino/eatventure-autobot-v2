@@ -7,13 +7,15 @@ import logging
 import math
 import time
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, reduce
 from itertools import groupby
+from typing import Literal
 
 import cv2
 import numpy as np
 
 from eatventure_autobot.detection.opencv_matcher import (
+    OpenCvTemplateMatcher,
     filter_by_template_consensus,
     hsv_ranges_mask,
 )
@@ -23,6 +25,7 @@ from eatventure_autobot.domain.protocols import InputController, ScreenCapture, 
 from eatventure_autobot.domain.state import BoostLevel, StationPanel
 from eatventure_autobot.domain.types import (
     BoundingBox,
+    CrateLidCandidate,
     HsvGate,
     MatchCandidate,
     MatchResult,
@@ -70,6 +73,12 @@ _POSITIONAL_GLYPH_MAX_WING_FRACTION = 0.2
 _POSITIONAL_PARTIAL_ROW_TOLERANCE = 4
 _POSITIONAL_PARTIAL_RED_FRACTION = (0.1, 0.65)
 _POSITIONAL_PARTIAL_INTERIOR_SCALE = 0.8
+# RedIcon5 crops the right half of a badge. Its glyph is 3 px left of the template center.
+_BADGE_TEMPLATE = "RedIcon5"
+_BADGE_SCREENING_MARGIN = 0.03
+_LOCAL_BADGE_MARGIN = 0.065
+_PROFILE_BADGE_MARGIN = 0.11
+_PROFILE_BADGE_REGION = BoundingBox(39, 98, 50, 111)
 
 
 @lru_cache(maxsize=4)
@@ -80,7 +89,8 @@ def _camera_window(width: int, height: int, pad_vertical: bool) -> np.ndarray:
 
 
 def _station_outline(frame: np.ndarray) -> np.ndarray:
-    return np.asarray(cv2.adaptiveThreshold(frame.min(axis=2), 255,
+    darkest = reduce(cv2.min, cv2.split(frame))
+    return np.asarray(cv2.adaptiveThreshold(darkest, 255,
         cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 15, -6))
 
 
@@ -97,7 +107,7 @@ def _dashed_footprint_border(outline: np.ndarray) -> bool:
     return dashed_sides >= _POSITIONAL_FOOTPRINT_MIN_DASHED_SIDES
 
 
-def _up_arrow_glyph(white: np.ndarray) -> bool:
+def _up_arrow_glyph(white: np.ndarray, *, require_head: bool = False) -> bool:
     height, width = white.shape
     _count, _labels, components, _centers = cv2.connectedComponentsWithStats(white)
     for left, top, glyph_width, glyph_height, area in components[1:]:
@@ -109,12 +119,49 @@ def _up_arrow_glyph(white: np.ndarray) -> bool:
                abs(top + glyph_height / 2 - height / 2)) > _POSITIONAL_GLYPH_CENTER_TOLERANCE:
             continue
         glyph = white[top:top + glyph_height, left:left + glyph_width] != 0
+        if require_head and glyph[:(glyph_height + 1) // 2].sum(axis=1).max() < glyph_width * 0.75:
+            continue  # A worker's Z has a narrow top stroke and widens at the bottom.
         lower = glyph[glyph_height // 2:]
         if float(lower[:, glyph_width // 2].mean()) < _POSITIONAL_GLYPH_MIN_STEM_FRACTION:
             continue
         edge_width = max(1, glyph_width // 4)
         wings = np.concatenate((lower[:, :edge_width], lower[:, -edge_width:]), axis=1)
         if float(wings.mean()) <= _POSITIONAL_GLYPH_MAX_WING_FRACTION:
+            return True
+    return False
+
+
+def _exclamation_glyph(white: np.ndarray) -> bool:
+    components = cv2.connectedComponentsWithStats(white)[2][1:]
+    for left, top, width, height, area in components:
+        if not (1 <= width <= 5 and 4 <= height <= 10 and area >= 4
+                and abs(left + width / 2 - 9) < 3 and abs(top + height / 2 - 7) < 3):
+            continue
+        if any(1 <= dw <= 5 and 1 <= dh <= 4 and size >= 2
+               and 1 <= dt - (top + height) <= 3
+               and abs(dl + dw / 2 - left - width / 2) <= 2
+               for dl, dt, dw, dh, size in components):
+            return True
+    return False
+
+
+def _worker_sleep_glyph(frame: np.ndarray, center: Point) -> bool:
+    """A worker's Z has two bars joined by a leftward diagonal instead of an arrow stem."""
+    x, y = center
+    patch = frame[max(0, y - 11):y + 12, max(0, x - 11):x + 12]
+    light = cv2.inRange(patch, (165, 165, 165), (255, 255, 255))
+    _, labels, components, _ = cv2.connectedComponentsWithStats(light)
+    for index, (left, top, width, height, _) in enumerate(components[1:], start=1):
+        if not (5 <= width <= 11 and 6 <= height <= 12
+                and abs(left + width / 2 - 11) <= 5 and abs(top + height / 2 - 11) <= 5):
+            continue
+        glyph = labels[top:top + height, left:left + width] == index
+        rows = glyph.sum(axis=1)
+        upper = int(rows[:height // 2].argmax())
+        lower = height // 2 + int(rows[height // 2:].argmax())
+        if (lower - upper >= 4 and min(rows[upper], rows[lower]) >= 0.65 * width
+                and np.flatnonzero(glyph[upper + 1]).mean()
+                - np.flatnonzero(glyph[lower - 1]).mean() >= 0.4 * width):
             return True
     return False
 
@@ -228,7 +275,7 @@ class GameVision:
         self._last_relocate_at = 0.0
         self._panel_template_sizes: dict[str, tuple[int, int]] = {}
         self._panel_cache: tuple[
-            np.ndarray, tuple[tuple[int, ...], BoundingBox | None, StrategyConfig],
+            np.ndarray, tuple[tuple[int, ...], BoundingBox | None, StrategyConfig, bool],
             BoundingBox | None,
         ] | None = None
 
@@ -365,7 +412,18 @@ class GameVision:
     # --- single-template reads -----------------------------------------------------------
 
     def find_new_level_button(self, frame: np.ndarray) -> MatchResult:
-        return self._find_one(frame, NEW_LEVEL_TEMPLATE, self._config.thresholds.new_level)
+        if (NEW_LEVEL_TEMPLATE in self._loaded and isinstance(self._matcher, OpenCvTemplateMatcher)
+                and not self._matcher.could_match_large_button(
+                    frame, NEW_LEVEL_TEMPLATE, self._config.thresholds.new_level)):
+            return MatchResult(found=False, best=None)
+        return self._labeled_button(frame, NEW_LEVEL_TEMPLATE, self._config.thresholds.new_level)
+
+    def _labeled_button(self, frame: np.ndarray, name: str, threshold: float) -> MatchResult:
+        result = self._find_one(frame, name, threshold)
+        if (result.best is not None and isinstance(self._matcher, OpenCvTemplateMatcher)
+                and not self._matcher.button_label_matches(frame, name, result.best.center)):
+            return MatchResult(found=False, best=None)
+        return result
 
     def find_unlock_button(
         self, frame: np.ndarray, search_region: BoundingBox | None = None,
@@ -373,12 +431,17 @@ class GameVision:
         return self._find_one(frame, UNLOCK_TEMPLATE, self._config.thresholds.unlock,
                               search_region=search_region)
 
+    def raw_unlock_match(self, frame: np.ndarray) -> MatchCandidate | None:
+        return self._find_one(frame, UNLOCK_TEMPLATE, 0.0).best
+
     def find_upgrade_station(
         self, frame: np.ndarray, threshold: float | None = None,
         search_region: BoundingBox | None = None,
     ) -> MatchResult:
         if self._config.strategy.enabled:
-            panel = self.station_panel_bounds(frame, near=search_region)
+            # The Unlock button also matches the Level price artwork, including while depressed.
+            # Only a Level header authorizes a station hold on these pixels.
+            panel = self.station_panel_bounds(frame, near=search_region, level_only=True)
             if panel is None:
                 return MatchResult(found=False, best=None)
             if search_region is None:
@@ -453,15 +516,17 @@ class GameVision:
 
     def station_panel_bounds(
         self, frame: np.ndarray, *, near: BoundingBox | None = None,
+        level_only: bool = False,
     ) -> BoundingBox | None:
         config = self._config.strategy
-        names = (config.panel_template, config.unlock_panel_template)
+        names = ((config.panel_template,) if level_only else
+                 (config.panel_template, config.unlock_panel_template))
         # A panel containing the held point can have its center offset from that point.
         centers = None if near is None else BoundingBox(
             near.x_min - 75, near.y_min - 85, near.x_max + 75, near.y_max + 85,
         )
         pixels, crop_x, crop_y = self._panel_pixels(frame, centers, names)
-        cache_key = (frame.shape, near, config)
+        cache_key = (frame.shape, near, config, level_only)
         cached = self._panel_cache
         if (cached is not None and cached[1] == cache_key
                 and cached[0].dtype == pixels.dtype and np.array_equal(cached[0], pixels)):
@@ -535,7 +600,9 @@ class GameVision:
         pixels, x, y = self._panel_pixels(frame, region, config.max_templates)
         centers = BoundingBox(region.x_min - x, region.y_min - y,
                               region.x_max - x, region.y_max - y)
-        max_frame = cv2.threshold(pixels, config.max_text_min_value, 255, cv2.THRESH_BINARY)[1]
+        panel_white = int(frame[region.y_min:region.y_max, region.x_min:region.x_max].max())
+        white_cutoff = round(config.max_text_min_value * panel_white / 255)
+        max_frame = cv2.threshold(pixels, white_cutoff, 255, cv2.THRESH_BINARY)[1]
         max_frame = cv2.GaussianBlur(max_frame, (3, 3), 0)
         if any(self._find_one(max_frame, name, config.max_threshold,
                              search_region=centers).found for name in config.max_templates):
@@ -564,17 +631,20 @@ class GameVision:
             unlock = self.find_unlock_button(frame, search_region=region)
             if unlock.found:
                 return StationPanelRead(StationPanel.AFFORDABLE, region, unlock=unlock.best)
-        locked = self._find_one(frame, config.locked_template, config.locked_threshold,
-                                search_region=region)
-        if locked.best is not None:
-            box = locked.best.bounding_box
+        if config.locked_template not in self._loaded:
+            return StationPanelRead(StationPanel.UNKNOWN, region)
+        locked = self._matcher.find_template_candidates(
+            frame, config.locked_template, config.locked_threshold, 3, None, search_region=region,
+        )
+        for candidate in locked:
+            box = candidate.bounding_box
             if held_position is not None and (
-                max(abs(locked.best.center[0] - held_position[0]),
-                    abs(locked.best.center[1] - held_position[1])) > tolerance
+                max(abs(candidate.center[0] - held_position[0]),
+                    abs(candidate.center[1] - held_position[1])) > tolerance
                 or not (box.x_min <= held_position[0] < box.x_max
                         and box.y_min <= held_position[1] < box.y_max)
             ):
-                return StationPanelRead(StationPanel.UNKNOWN, region)
+                continue
             hsv = cv2.cvtColor(frame[box.y_min:box.y_max, box.x_min:box.x_max], cv2.COLOR_BGR2HSV)
             red = hsv_ranges_mask(hsv, config.locked_price_hsv.ranges)
             if cv2.countNonZero(red) / red.size >= config.locked_price_hsv.min_match_ratio:
@@ -803,15 +873,33 @@ class GameVision:
             # Translucent dashed borders keep their local contrast across floor colours.
             if outline is None:
                 outline = _station_outline(frame)
-            border = cv2.cvtColor(cv2.GaussianBlur(outline, (3, 3), 0), cv2.COLOR_GRAY2BGR)
+            border = cv2.GaussianBlur(outline, (3, 3), 0)
+            if not isinstance(self._matcher, OpenCvTemplateMatcher):
+                border = cv2.cvtColor(border, cv2.COLOR_GRAY2BGR)
             for built, names in groupby(markers, key=lambda name: name.startswith("stationBuilt")):
+                templates = tuple(names)
+                screen_wide = "stationMarkerWide" in templates
+                threshold = _BUILT_STATION_MIN_CONFIDENCE if built else config.marker_threshold
                 found = self._matcher.find_candidates_across_templates(
-                    frame if built else border, tuple(names),
-                    _BUILT_STATION_MIN_CONFIDENCE if built else config.marker_threshold, 15, None,
+                    frame if built else border, templates,
+                    max(0.0, threshold - 0.11) if screen_wide else threshold, 15, None,
                     search_region=BoundingBox(0, _WORLD_SEARCH_TOP, frame.shape[1], bottom),
                 )
-                targets.extend(candidate for candidate in found
-                               if candidate.bounding_box.y_max <= bottom)
+                clean_outline = None
+                for candidate in found:
+                    box = candidate.bounding_box
+                    if box.y_max > bottom:
+                        continue
+                    if candidate.confidence < threshold:
+                        if candidate.template_name != "stationMarkerWide":
+                            continue
+                        if clean_outline is None:
+                            clean_outline = cv2.morphologyEx(
+                                outline, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8),
+                            )
+                        if self._positional_footprint(frame, clean_outline, box, bottom) is None:
+                            continue
+                    targets.append(candidate)
             targets = self._matcher.suppress_overlaps(targets, 0.3)
         offset_x, offset_y = self._config.red_icon.offset
         margin = self._config.red_icon.fast_min_distance
@@ -825,13 +913,15 @@ class GameVision:
         zones = self._config.forbidden_zones
         protected = (*zones.numbered_zones, zones.click_zone, *zones.event_zone_options.values())
         if self.fast_red_icon_mode and not any(
-            _WORLD_SEARCH_TOP <= icon.center[1] + offset_y < bottom
+            icon.confidence >= self._config.thresholds.red_icon
+            and _WORLD_SEARCH_TOP <= icon.center[1] + offset_y < bottom
             and 0 <= icon.center[0] + offset_x < frame.shape[1]
             and not any(zone.contains(icon.center[0] + offset_x, icon.center[1] + offset_y)
                         for zone in protected) for icon in icons
         ):
+            faint = [icon for icon in icons if icon.confidence < self._config.thresholds.red_icon]
             icons = self.find_red_icons(frame, force_normal_mode=True, search_region=region,
-                                        raw_by_name=raw_by_name)
+                                        raw_by_name=raw_by_name) + faint
         for icon in icons:
             target = _shifted(icon, *self._config.red_icon.offset)
             if (not _WORLD_SEARCH_TOP <= target.center[1] < bottom
@@ -904,7 +994,8 @@ class GameVision:
         region = BoundingBox(75, 25, 175, 48)
         found = [level for name, level in zip(config.boost_templates,
                  (BoostLevel.X48, BoostLevel.X480), strict=True)
-                 if self._find_one(frame, name, config.threshold, search_region=region).found]
+                 if self._find_one(frame, name, max(0.0, config.threshold - 0.005),
+                                   search_region=region).found]
         return found[0] if len(found) == 1 else BoostLevel.UNKNOWN
 
     def restaurant_world_visible(self, frame: np.ndarray) -> bool:
@@ -937,6 +1028,12 @@ class GameVision:
 
     def restaurant_start(self, frame: np.ndarray) -> bool:
         config = self._config.strategy
+        if (NEW_LEVEL_TEMPLATE in self._loaded and config.restaurant_template in self._loaded
+                and isinstance(self._matcher, OpenCvTemplateMatcher)):
+            button = self.find_new_level_button(frame).best
+            return button is not None and self._matcher.button_label_matches(
+                frame, config.restaurant_template, button.center,
+            )
         binary = cv2.threshold(frame, config.max_text_min_value, 255, cv2.THRESH_BINARY)[1]
         return self._find_one(binary, config.restaurant_template, config.threshold).found
 
@@ -946,11 +1043,18 @@ class GameVision:
 
     def find_city_continue(self, frame: np.ndarray) -> MatchResult:
         config = self._config.strategy
-        return self._find_one(frame, config.city_continue_template, config.threshold)
+        return self._labeled_button(frame, config.city_continue_template, config.threshold)
 
     def stats_panel_ready(self, frame: np.ndarray) -> bool:
-        return any(candidate.center == self._config.click_targets.stats_upgrade_close_pos
-                   for candidate in self.find_close_buttons(frame))
+        center = self._config.click_targets.stats_upgrade_close_pos
+        config = self._config.close_button
+        matcher = self._matcher
+        if isinstance(matcher, OpenCvTemplateMatcher) and not any(
+            matcher.color_gate_at(frame, name, center, config.hsv)
+            for name in config.template_names if name in self._loaded
+        ):
+            return False
+        return any(candidate.center == center for candidate in self.find_close_buttons(frame))
 
     def find_red_icons(
         self, frame: np.ndarray, force_normal_mode: bool = False,
@@ -969,16 +1073,160 @@ class GameVision:
         # Fast mode scans a single template, so consensus is trivially satisfied; normal mode
         # requires several template variants to agree on the same spot.
         min_matches = 1 if use_fast else min(self._config.red_icon.min_matches, len(loaded))
-        return self._gather(
+        threshold = self._config.thresholds.red_icon
+        screen_faint = (_BADGE_TEMPLATE in loaded
+                        and isinstance(self._matcher, OpenCvTemplateMatcher))
+        local_read = (search_region is not None and search_region.x_max - search_region.x_min <= 30
+                      and search_region.y_max - search_region.y_min <= 30)
+        margin = _LOCAL_BADGE_MARGIN if local_read else _BADGE_SCREENING_MARGIN
+        found = self._gather(
             frame,
             loaded,
-            self._config.thresholds.red_icon,
+            max(0.0, threshold - margin) if screen_faint else threshold,
             self._config.red_icon.fast_min_distance,
             self._config.red_icon.hsv,
             min_matches,
             iou_threshold=self._config.red_icon.nms_iou_threshold,
             search_region=search_region, raw_by_name=raw_by_name,
+            strong_badge_threshold=threshold if screen_faint else None,
         )
+        if screen_faint:
+            self._add_unmatched_badges(frame, found, loaded, min_matches, use_fast, search_region)
+        if not screen_faint or frame.shape[0] < 125 or frame.shape[1] < 52:
+            return found
+        region = _PROFILE_BADGE_REGION
+        if search_region is not None:
+            if region.iou(search_region) == 0:
+                return found
+            region = BoundingBox(max(region.x_min, search_region.x_min),
+                                 max(region.y_min, search_region.y_min),
+                                 min(region.x_max, search_region.x_max),
+                                 min(region.y_max, search_region.y_max))
+        if any(region.x_min <= c.center[0] < region.x_max
+               and region.y_min <= c.center[1] < region.y_max for c in found):
+            return found
+        profile = self._gather(
+            frame, loaded, max(0.0, threshold - _PROFILE_BADGE_MARGIN), 3,
+            self._config.red_icon.hsv, min_matches, self._config.red_icon.nms_iou_threshold,
+            search_region=region, strong_badge_threshold=threshold,
+        )
+        if profile:
+            found.append(max(profile, key=lambda c: c.confidence))
+        return found
+
+    def _add_unmatched_badges(
+        self, frame: np.ndarray, found: list[MatchCandidate], names: tuple[str, ...],
+        min_matches: int, use_fast: bool, region: BoundingBox | None,
+    ) -> None:
+        """Spend the wider score range and extra template votes only on unclaimed red faces."""
+        cfg = self._config.red_icon
+        left, right = 0, frame.shape[1]
+        top, bottom = 0, frame.shape[0]
+        if region is not None:
+            left, right = max(left, region.x_min), min(right, region.x_max)
+            top, bottom = max(top, region.y_min), min(bottom, region.y_max)
+        if right - left < 16 or bottom - top < 12:
+            return
+        hsv = cv2.cvtColor(frame[top:bottom, left:right], cv2.COLOR_BGR2HSV)
+        # A narrower red face separates arrows from touching price text and scenery.
+        red = cv2.bitwise_or(cv2.inRange(hsv, (0, 100, 165), (6, 220, 255)),
+                             cv2.inRange(hsv, (171, 100, 165), (179, 220, 255)))
+        stats = cv2.connectedComponentsWithStats(red)[2][1:]
+        sizes = ((stats[:, 2] >= 14) & (stats[:, 2] <= 30) & (stats[:, 3] >= 12)
+                 & (stats[:, 3] <= 30) & (stats[:, 4] >= 100))
+        for x, y, width, height, _ in stats[sizes]:
+            cx, cy = left + int(x + width // 2), top + int(y + height // 2)
+            if any(math.dist((cx, cy), c.center) <= 10 for c in found):
+                continue
+            local = BoundingBox(max(left, cx - 8), max(top, cy - 8),
+                                min(right, cx + 9), min(bottom, cy + 9))
+            threshold = self._config.thresholds.red_icon
+            floor = max(0.0, threshold - _LOCAL_BADGE_MARGIN)
+            raw: dict[str, list[MatchCandidate]] = {}
+            matches = self._gather(frame, names, floor, 3, cfg.hsv, min_matches,
+                                   cfg.nms_iou_threshold, search_region=local, raw_by_name=raw,
+                                   strong_badge_threshold=threshold)
+            if not matches and use_fast and _WORLD_SEARCH_TOP <= cy < self._world_bottom(frame):
+                normal = tuple(n for n in cfg.normal_template_names if n in self._loaded)
+                if len(normal) >= cfg.min_matches:
+                    matches = self._gather(frame, normal, floor, 3, cfg.hsv, cfg.min_matches,
+                                           cfg.nms_iou_threshold, search_region=local,
+                                           raw_by_name=raw, strong_badge_threshold=threshold)
+            if matches:
+                found.append(matches[0])
+
+    def _badge_glyph(self, frame: np.ndarray, center: Point, *, profile_only: bool = False) -> bool:
+        x, y = center
+        if profile_only and not (39 <= x <= 49 and 98 <= y <= 110):
+            return False
+        if x < 12 or y < 9:
+            return False
+        patch = frame[y - 9:y + 10, x - 12:x + 7]
+        if patch.shape[:2] != (19, 19):
+            return False
+        white_floor = max(160, min(210, round(0.92 * float(patch.max()))))
+        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+        white = cv2.inRange(hsv, (0, 0, white_floor), (179, 75, 255))
+        if not profile_only and _up_arrow_glyph(white, require_head=True):
+            # The control must still expose red face on all sides. Open panels can cover its top.
+            red = hsv_ranges_mask(hsv, self._config.red_icon.hsv.ranges)
+            sides = red[1:4, 6:13], red[-4:-1, 6:13], red[6:13, 1:4], red[6:13, -4:-1]
+            return all(cv2.countNonZero(side) >= 14 for side in sides)
+        # An exclamation mark identifies a HUD badge, never an actionable world station.
+        ox, oy = self._config.red_icon.offset
+        zones = self._config.forbidden_zones
+        if not any(zone.contains(x + ox, y + oy) for zone in (*zones.numbered_zones,
+                                                               zones.click_zone)):
+            return False
+        exclamation = _exclamation_glyph(white)
+        if exclamation and not profile_only:
+            return True
+        # The profile badge overlaps a dark avatar head on a white button.
+        if not (39 <= x <= 49 and 98 <= y <= 110 and y + 14 < frame.shape[0]):
+            return False
+        backing = frame[y + 10:y + 14, x - 27:x - 9]
+        if (np.count_nonzero(backing.max(axis=2) < 75) < 12
+                or np.count_nonzero(backing.min(axis=2) > white_floor) < 12):
+            return False
+        # Saturated red antialiasing can bridge the stem and dot in the HSV value channel.
+        white = cv2.inRange(patch, (white_floor,) * 3, (255, 255, 255))
+        return exclamation or _exclamation_glyph(white)
+
+    def confirm_faint_red_icon(self, target: MatchCandidate, *, shifted: bool) -> bool:
+        """Check a weak queued target against current pixels immediately before its click."""
+        cfg = self._config.red_icon
+        supplemental = (self.fast_red_icon_mode
+                        and target.template_name in cfg.normal_template_names
+                        and target.template_name not in cfg.fast_template_names)
+        if not supplemental and (target.template_name != _BADGE_TEMPLATE
+                                 or target.confidence >= self._config.thresholds.red_icon):
+            return True
+        x, y = target.center
+        if shifted:
+            x -= self._config.red_icon.offset[0]
+            y -= self._config.red_icon.offset[1]
+        region = BoundingBox(x - 2, y - 2, x + 3, y + 3)
+        frame = self.capture()
+        if self.find_close_buttons(frame):
+            return False
+        if supplemental:
+            around = BoundingBox(x - 7, y - 7, x + 8, y + 8)
+            return any(math.dist((x, y), c.center) <= 6 for c in self.find_red_icons(
+                frame, force_normal_mode=True, search_region=around,
+            ))
+        best = self._matcher.find_template(
+            frame, _BADGE_TEMPLATE, max(0.0, self._config.thresholds.red_icon -
+                                         _LOCAL_BADGE_MARGIN), self._config.red_icon.hsv,
+            search_region=region,
+        ).best
+        if best is None or not self._badge_glyph(frame, best.center):
+            return False
+        if self.fast_red_icon_mode:
+            return True
+        # The other Normal template crops anchor up to 5 px away from RedIcon5.
+        around = BoundingBox(x - 7, y - 7, x + 8, y + 8)
+        return any(math.dist(best.center, c.center) <= 6
+                   for c in self.find_red_icons(frame, search_region=around))
 
     def new_level_icon_seen(self, frame: np.ndarray) -> bool:
         zone = self._config.red_icon_zones.new_level_zone
@@ -988,28 +1236,74 @@ class GameVision:
                              frame.shape[0] if zone.y_max is None else zone.y_max + 1)
         return self.split_red_icons(self.find_red_icons(frame, search_region=region))[1]
 
-    def stats_icon_seen(self, frame: np.ndarray) -> bool:
-        """Read only the stats signal, keeping the matcher's full-frame coordinates."""
+    def stats_icon_seen(self, frame: np.ndarray, *, pulse: bool = False) -> bool:
+        return self.read_stats_badge(frame, pulse_only=pulse) != "absent"
+
+    def read_stats_badge(
+        self, frame: np.ndarray, *, pulse_only: bool = False,
+    ) -> Literal["absent", "steady", "pulse"]:
+        """Classify the supplied frame so the caller can recheck a pulse before input."""
         zone = self._config.red_icon_zones.upgrade_zone
         if frame.shape[0] <= zone.y_min:
-            return False
+            return "absent"
         region = BoundingBox(zone.x_min, zone.y_min, zone.x_max + 1,
                              frame.shape[0] if zone.y_max is None else zone.y_max + 1)
-        return self.split_red_icons(self.find_red_icons(frame, search_region=region))[2]
+        if self._stats_pulse_glyph(frame):
+            raw: dict[str, list[MatchCandidate]] = {}
+            if self.fast_red_icon_mode and not pulse_only:
+                icons = self.find_red_icons(frame, search_region=region, raw_by_name=raw)
+                if self.split_red_icons(icons)[2]:
+                    return "steady"
+            icons = self.find_red_icons(frame, force_normal_mode=True, search_region=region,
+                                        raw_by_name=raw)
+            return "pulse" if self.split_red_icons(icons)[2] else "absent"
+        if pulse_only:
+            return "absent"
+        icons = self.find_red_icons(frame, search_region=region)
+        return "steady" if self.split_red_icons(icons)[2] else "absent"
 
-    def find_boxes(self, frame: np.ndarray) -> list[MatchCandidate]:
-        loaded = tuple(name for name in self._config.box.template_names if name in self._loaded)
+    def _stats_pulse_glyph(self, frame: np.ndarray) -> bool:
+        x, y = self._config.click_targets.stats_upgrade_button_pos
+        if not (31 <= x < frame.shape[1] - 12 and 47 <= y < frame.shape[0]):
+            return False
+        blue, green, red = map(int, frame[y - 13, x + 12])
+        if not (blue >= 210 and green >= 145 and blue - green >= 35 and green - red >= 60
+                and frame[y - 13, x - 1].min() >= 210):
+            return False
+        glyph = frame[y - 47:y - 28, x - 31:x - 12]
+        white = cv2.inRange(cv2.cvtColor(glyph, cv2.COLOR_BGR2HSV), *_ARROW_GLYPH_WHITE_HSV)
+        return _up_arrow_glyph(white, require_head=True)
+
+    def find_boxes(
+        self, frame: np.ndarray, *, overlapping: BoundingBox | None = None,
+        include_lids: bool = False,
+    ) -> list[MatchCandidate]:
+        """A recheck may skip the scan when no crate can overlap the previous box."""
+        config = self._config.box
+        loaded = tuple(name for name in config.template_names if name in self._loaded)
         if not loaded:
             return []
-        return self._gather(
-            frame,
-            loaded,
-            self._config.thresholds.box,
-            self._config.box.min_distance,
-            self._config.box.hsv,
-            min(self._config.box.min_matches, len(loaded)),
-            iou_threshold=self._config.box.nms_iou_threshold,
-        )
+        threshold = self._config.thresholds.box
+        if isinstance(self._matcher, OpenCvTemplateMatcher):
+            raw = self._matcher.find_box_candidates(
+                frame, loaded, threshold, config.min_distance, config.hsv, overlapping,
+                include_lids=include_lids and config.min_matches == 1,
+            )
+        else:
+            raw = self._matcher.find_candidates_across_templates(
+                frame, loaded, threshold, config.min_distance, config.hsv,
+            )
+        lids = [item for item in raw if isinstance(item, CrateLidCandidate)]
+        if lids:
+            strong = [item for item in raw if not isinstance(item, CrateLidCandidate)]
+            kept = self._matcher.suppress_overlaps(strong, config.nms_iou_threshold)
+            for item in sorted(lids, key=lambda candidate: candidate.confidence, reverse=True):
+                if all(item.bounding_box.iou(other.bounding_box) <= config.nms_iou_threshold
+                       for other in kept):
+                    kept.append(item)
+            return kept
+        return self._merge_candidates(raw, min(config.min_matches, len(loaded)),
+                                     config.nms_iou_threshold)
 
     def find_close_buttons(self, frame: np.ndarray) -> list[MatchCandidate]:
         """The red X of a popup, found the same way boxes are: masked template match plus the
@@ -1120,6 +1414,7 @@ class GameVision:
         iou_threshold: float,
         *, search_region: BoundingBox | None = None,
         raw_by_name: dict[str, list[MatchCandidate]] | None = None,
+        strong_badge_threshold: float | None = None,
     ) -> list[MatchCandidate]:
         missing = (template_names if raw_by_name is None else
                    tuple(dict.fromkeys(n for n in template_names if n not in raw_by_name)))
@@ -1133,6 +1428,31 @@ class GameVision:
                 raw_by_name[candidate.template_name].append(candidate)
             # Stable equal-confidence ties follow this mode's configured template order.
             raw = [item for name in template_names for item in raw_by_name[name]]
+        if strong_badge_threshold is None:
+            return self._merge_candidates(raw, min_matches, iou_threshold)
+        strong = [item for item in raw if item.confidence >= strong_badge_threshold]
+        selected = self._merge_candidates(strong, min_matches, iou_threshold)
+        if min_matches > 1:
+            selected = [item for item in selected if item.template_name == _BADGE_TEMPLATE
+                        or not _worker_sleep_glyph(frame, item.center)]
+        for item in raw:
+            if (item.template_name != _BADGE_TEMPLATE or item.confidence >= strong_badge_threshold
+                    or any(item.bounding_box.iou(c.bounding_box) > iou_threshold for c in selected)
+                    or not self._badge_glyph(
+                        frame, item.center,
+                        profile_only=(item.confidence
+                                      < strong_badge_threshold - _LOCAL_BADGE_MARGIN),
+                    )):
+                continue
+            if min_matches > 1 and len({c.template_name for c in raw
+                    if item.bounding_box.iou(c.bounding_box) > iou_threshold}) < min_matches:
+                continue
+            selected.append(item)
+        return selected
+
+    def _merge_candidates(
+        self, raw: list[MatchCandidate], min_matches: int, iou_threshold: float,
+    ) -> list[MatchCandidate]:
         if min_matches > 1:
             return filter_by_template_consensus(raw, min_matches, iou_threshold)
         return self._matcher.suppress_overlaps(raw, iou_threshold)

@@ -10,7 +10,9 @@ extra ad-hoc pixel-distance pre-filter — a more principled and equally effecti
 """
 
 import logging
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from itertools import pairwise
 from pathlib import Path
 from typing import NamedTuple
 
@@ -20,6 +22,7 @@ import numpy as np
 from eatventure_autobot.domain.errors import DetectionError
 from eatventure_autobot.domain.types import (
     BoundingBox,
+    CrateLidCandidate,
     HsvGate,
     HsvRange,
     MatchCandidate,
@@ -33,6 +36,73 @@ logger = logging.getLogger(__name__)
 _DEFAULT_NMS_IOU_THRESHOLD = 0.20
 _MEAN_BGR = np.full((1, 3), 1 / 3, dtype=np.float32)
 _PANEL_SCORE_ROUNDOFF = 2e-5
+_LID_COLOR_MARGIN = 0.16  # JPEG-60 preserves the slats but moves gold pixels out of the HSV gate.
+
+
+def _crate_lid_matches(frame: np.ndarray, template: np.ndarray, box: BoundingBox) -> bool:
+    """Check the bright wooden lid and its dark parallel gaps, above the front-facing rails."""
+    if template.shape[:2] not in {(36, 35), (45, 36), (46, 32), (47, 37)}:
+        return False
+    patch = frame[box.y_min:box.y_max, box.x_min:box.x_max]
+    lid, model = patch[3:24, 3:-3], template[3:24, 3:-3]
+
+    def correlation(first: np.ndarray, second: np.ndarray) -> float:
+        return float(cv2.matchTemplate(first, second, cv2.TM_CCOEFF_NORMED)[0, 0])
+
+    if correlation(lid, model) < 0.64:
+        return False
+    gray, reference = (cv2.cvtColor(item, cv2.COLOR_BGR2GRAY) for item in (lid, model))
+    edges = (cv2.Sobel(item, cv2.CV_32F, 0, 1, ksize=3) for item in (gray, reference))
+    if correlation(*edges) < 0.70:
+        return False
+    rows = (cv2.reduce(item, 1, cv2.REDUCE_AVG, dtype=cv2.CV_32F) for item in (gray, reference))
+    return correlation(*rows) >= 0.70
+
+
+def _crate_lid_candidates(
+    frame: np.ndarray, small_gray: np.ndarray, template: np.ndarray, name: str,
+    threshold: float, ratio: float, integral: np.ndarray,
+) -> list[MatchCandidate]:
+    """Locate crates at half size, then verify color, template error and slats at native size."""
+    h, w = template.shape[:2]
+    if (h, w) not in ((36, 35), (47, 37)) or template.dtype != np.uint8:
+        return []
+    if frame.shape[0] < h or frame.shape[1] < w:
+        return []
+    model = cv2.resize(cv2.cvtColor(template, cv2.COLOR_BGR2GRAY), (w // 2, h // 2),
+                       interpolation=cv2.INTER_AREA)
+    scores = cv2.matchTemplate(small_gray, model, cv2.TM_CCOEFF_NORMED)
+    maxima = cv2.dilate(scores, np.ones((7, 7), np.uint8))
+    ys, xs = np.where((scores >= 0.395) & (scores == maxima))
+    # A full-size match within four pixels must have enough wood-colored pixels inside
+    # this enlarged support. Reject impossible proposals before native local scoring.
+    left, top = np.maximum(0, 2 * xs - 4), np.maximum(0, 2 * ys - 4)
+    right = np.minimum(frame.shape[1], 2 * xs + w + 5)
+    bottom = np.minimum(frame.shape[0], 2 * ys + h + 5)
+    counts = (integral[bottom, right] - integral[top, right]
+              - integral[bottom, left] + integral[top, left])
+    color_floor = max(0.23, ratio - _LID_COLOR_MARGIN)
+    score_floor = max(0.895, threshold - 0.035)
+    found: list[MatchCandidate] = []
+    for index in np.flatnonzero(counts >= color_floor * w * h):
+        x0, y0 = int(left[index]), int(top[index])
+        patch = frame[y0:int(bottom[index]), x0:int(right[index])]
+        if patch.shape[0] < h or patch.shape[1] < w:
+            continue
+        local_scores = cv2.matchTemplate(patch, template, cv2.TM_SQDIFF_NORMED)
+        error, _, (dx, dy), _ = cv2.minMaxLoc(local_scores)
+        confidence = 1.0 - error
+        if confidence < score_floor:
+            continue
+        x, y = x0 + dx, y0 + dy
+        color = (integral[y + h, x + w] - integral[y, x + w]
+                 - integral[y + h, x] + integral[y, x]) / (w * h)
+        if color < color_floor or (color < ratio and confidence < threshold):
+            continue
+        bounds = BoundingBox(x, y, x + w, y + h)
+        if _crate_lid_matches(frame, template, bounds):
+            found.append(CrateLidCandidate(name, confidence, (x + w // 2, y + h // 2), bounds))
+    return found
 
 
 def _as_bgr(image: np.ndarray, label: str) -> np.ndarray:
@@ -70,6 +140,7 @@ class _Pattern(NamedTuple):
     top: int
     gray: np.ndarray | None
     header_mean: np.ndarray | None
+    active_pixels: int
 
 
 def _prepare_pattern(template: np.ndarray, mask: np.ndarray | None) -> _Pattern:
@@ -85,33 +156,68 @@ def _prepare_pattern(template: np.ndarray, mask: np.ndarray | None) -> _Pattern:
                 mask = mask[y:y + height, x:x + width]
                 if np.all(mask):
                     mask = None
-                    if pixels.ndim == 3 and pixels.shape[2] == 3:
-                        header_mean = cv2.transform(pixels, _MEAN_BGR)
         elif np.all(mask):
             mask = None
     gray = None
     if (pixels.ndim == 3 and pixels.shape[2] == 3 and (mask is None or mask.ndim == 2)
             and all(np.array_equal(pixels[..., 0], pixels[..., ch]) for ch in (1, 2))):
         gray = np.ascontiguousarray(pixels[..., 0])
-    return _Pattern(pixels, mask, left, top, gray, header_mean)
+    if mask is None and pixels.ndim == 3 and pixels.shape[2] == 3:
+        header_mean = cv2.transform(pixels, _MEAN_BGR)
+    active_pixels = (pixels.shape[0] * pixels.shape[1] if mask is None
+                     else int(np.count_nonzero(mask)))
+    return _Pattern(pixels, mask, left, top, gray, header_mean, active_pixels)
+
+
+def _possible_box_color(
+    integral: np.ndarray, size: tuple[int, int], pattern: _Pattern, ratio: float,
+    overlapping: BoundingBox | None,
+) -> bool:
+    """Upper-bound matching opaque pixels at every eligible top-left placement."""
+    height, width = size
+    top = left = 0
+    bottom, right = integral.shape[0] - height, integral.shape[1] - width
+    if overlapping is not None:
+        # Any positive IoU needs at least one row and column of intersection.
+        top, left = max(0, overlapping.y_min - height + 1), max(0, overlapping.x_min - width + 1)
+        bottom, right = min(bottom, overlapping.y_max), min(right, overlapping.x_max)
+    if bottom <= top or right <= left:
+        return False
+    counts = _color_counts(integral, pattern, left, top, right, bottom)
+    return bool(counts.max() / pattern.active_pixels >= ratio)
+
+
+def _color_counts(
+    integral: np.ndarray, pattern: _Pattern, left: int, top: int, right: int, bottom: int,
+) -> np.ndarray:
+    left, right = left + pattern.left, right + pattern.left
+    top, bottom = top + pattern.top, bottom + pattern.top
+    h, w = pattern.pixels.shape[:2]
+    return np.asarray(integral[top + h:bottom + h, left + w:right + w]
+                      - integral[top:bottom, left + w:right + w]
+                      - integral[top + h:bottom + h, left:right] + integral[top:bottom, left:right])
 
 
 def _panel_score_crop(
     frame: np.ndarray, template: np.ndarray, pattern: _Pattern, threshold: float,
 ) -> tuple[np.ndarray, int, int]:
     """Bound all possible full-colour matches using the panel's opaque rectangular header."""
-    if pattern.header_mean is None or frame.dtype != np.uint8 or threshold <= 0:
+    if (pattern.header_mean is None or pattern.header_mean.dtype != np.uint8
+            or frame.dtype != np.uint8 or not 0 < threshold <= 1):
         return frame, 0, 0
     left, top = pattern.left, pattern.top
     height, width = pattern.header_mean.shape[:2]
     h, w = template.shape[:2]
     pixels = frame[top:frame.shape[0] - h + top + height, left:frame.shape[1] - w + left + width]
-    # Averaging BGR can only reduce RMS error (Cauchy–Schwarz). A passing normalized SQDIFF
-    # has mean squared channel error <= (1-threshold)*255² on uint8 pixels. Two intensity
-    # levels cover uint8 rounding and OpenCV correlation round-off.
+    # For a passing normalized SQDIFF d, (|I| - |T|)² <= d |I| |T|, so
+    # |I|/|T| <= 1 + d/2 + sqrt(d + d²/4). Averaging BGR reduces squared error by
+    # at least a factor of three. Two intensity levels cover projection and DFT rounding.
     coarse = cv2.matchTemplate(cv2.transform(pixels, _MEAN_BGR), pattern.header_mean,
                                cv2.TM_SQDIFF)
-    limit = width * height * (255 * np.sqrt(1 - threshold) + 2) ** 2
+    error = 1 - threshold + _PANEL_SCORE_ROUNDOFF
+    norm_ratio = 1 + error / 2 + np.sqrt(error + error * error / 4)
+    limit = (cv2.norm(pattern.pixels) * np.sqrt(error * norm_ratio / 3)
+             + 2 * np.sqrt(width * height)) ** 2
     x, y, cols, rows = cv2.boundingRect((coarse <= limit).astype(np.uint8))
     if not cols or not rows:
         return frame[:0, :0], 0, 0
@@ -131,7 +237,9 @@ def _match_template(
         screenshot = screenshot[top:screenshot.shape[0] - template.shape[0] + top + height,
                                 left:screenshot.shape[1] - template.shape[1] + left + width]
         pixels = pattern.pixels
-        if (pattern.gray is not None and screenshot.ndim == 3 and screenshot.shape[2] == 3
+        if screenshot.ndim == 2 and pattern.gray is not None:
+            pixels = pattern.gray
+        elif (pattern.gray is not None and screenshot.ndim == 3 and screenshot.shape[2] == 3
                 and all(np.array_equal(screenshot[..., 0], screenshot[..., ch]) for ch in (1, 2))):
             screenshot = np.ascontiguousarray(screenshot[..., 0])
             pixels = pattern.gray
@@ -178,6 +286,45 @@ def _local_minima_candidates(
         if min_value <= max_score:
             candidates.append((int(x + min_location[0]), int(y + min_location[1])))
     return candidates
+
+
+def _color_screened_scores(
+    frame: np.ndarray, template: np.ndarray, mask: np.ndarray | None, pattern: _Pattern,
+    name: str, threshold: float, distance: int, integral: np.ndarray, ratio: float,
+) -> np.ndarray | None:
+    """Score every possible colour-gated match and its competing local minima."""
+    height, width = template.shape[:2]
+    rows, cols = frame.shape[0] - height + 1, frame.shape[1] - width + 1
+    counts = _color_counts(integral, pattern, 0, 0, cols, rows)
+    possible = np.asarray(counts / pattern.active_pixels >= ratio, dtype=np.uint8)
+    if not cv2.countNonZero(possible):
+        return None
+    # An ineligible neighbour can still suppress an eligible minimum. Keep its whole kernel.
+    radius = max(2, min(distance, rows, cols) // 2 + 1)
+    kernel = np.ones((2 * radius + 1, 2 * radius + 1), np.uint8)
+    contours, _ = cv2.findContours(cv2.dilate(possible, kernel), cv2.RETR_EXTERNAL,
+                                   cv2.CHAIN_APPROX_SIMPLE)
+    regions = [cv2.boundingRect(c) for c in contours]
+    if sum((rw + width - 1) * (rh + height - 1) for _, _, rw, rh in regions) >= (
+        frame.shape[0] * frame.shape[1] // 2
+    ):
+        return _match_template(frame, template, mask, name, pattern)
+    scores = np.ones((rows, cols), np.float32)
+    cutoff = 1 - threshold + _PANEL_SCORE_ROUNDOFF
+    for left, top, rw, rh in regions:
+        right, bottom = left + rw, top + rh
+        local = _match_template(frame[top:bottom + height - 1, left:right + width - 1],
+                                template, mask, name, pattern)
+        if local is None:
+            return _match_template(frame, template, mask, name, pattern)
+        # A connected plateau on a crop boundary could select a different representative.
+        if ((left and local[:, :radius].min() <= cutoff)
+                or (right < cols and local[:, -radius:].min() <= cutoff)
+                or (top and local[:radius].min() <= cutoff)
+                or (bottom < rows and local[-radius:].min() <= cutoff)):
+            return _match_template(frame, template, mask, name, pattern)
+        scores[top:bottom, left:right] = local
+    return scores
 
 
 def _hsv_range_mask(
@@ -401,6 +548,67 @@ class OpenCvTemplateMatcher:
                         clipped = BoundingBox(left, top, right, bottom)
         return clipped
 
+    def could_match_large_button(self, frame: np.ndarray, name: str, threshold: float) -> bool:
+        """Reject an absent opaque button cheaply. A possible hit still uses the full grid."""
+        template, mask, pattern = self._lookup(name)
+        if (not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.shape[2] != 3
+                or not frame.size or frame.dtype != np.uint8):
+            return True  # Let the regular matcher convert or diagnose this input.
+        height, width = template.shape[:2]
+        rows, cols = frame.shape[:2]
+        if rows < height or cols < width:
+            return False
+        if (template.dtype != np.uint8 or pattern.mask is not None
+                or pattern.pixels.shape != template.shape or not 0.9 <= threshold <= 1):
+            return True
+
+        stride = 8
+        blocks_y, blocks_x = (height - stride + 1) // stride, (width - stride + 1) // stride
+        if min(blocks_y, blocks_x) < 2:
+            return True
+        # Full blocks for every possible placement phase, including the last legal edge.
+        means = cv2.boxFilter(template, cv2.CV_32F, (stride, stride), anchor=(0, 0))
+        phases = [means[y:y + blocks_y * stride:stride, x:x + blocks_x * stride:stride]
+                  for y in range(stride) for x in range(stride)]
+        reference = np.ascontiguousarray(phases[(stride // 2) * stride + stride // 2])
+        phase_error = max(cv2.norm(reference, phase) for phase in phases)
+        error = 1 - threshold + _PANEL_SCORE_ROUNDOFF
+        norm_ratio = 1 + error / 2 + np.sqrt(error + error * error / 4)
+        # Averaging disjoint 8x8 blocks divides the L2 error bound by 8. Allow the
+        # worst alignment shift and two intensity levels for rounding the screen averages.
+        limit = (cv2.norm(template) * np.sqrt(error * norm_ratio) / stride
+                 + phase_error + 2 * np.sqrt(reference.size)) ** 2
+        small = cv2.resize(frame[:rows // stride * stride, :cols // stride * stride],
+                           (cols // stride, rows // stride), interpolation=cv2.INTER_AREA)
+        scores = cv2.matchTemplate(small.astype(np.float32), reference, cv2.TM_SQDIFF)
+        legal_rows = (rows - height + stride - 1) // stride + 1
+        legal_cols = (cols - width + stride - 1) // stride + 1
+        possible = np.asarray(scores[:legal_rows, :legal_cols] <= limit, dtype=np.uint8)
+        _, _, regions, _ = cv2.connectedComponentsWithStats(possible)
+        for x, y, w, h, _area in regions[1:]:
+            left, top = max(0, (x - 1) * stride + 1), max(0, (y - 1) * stride + 1)
+            crop = frame[top:(y + h - 1) * stride + height, left:(x + w - 1) * stride + width]
+            exact = _match_template(crop, template, mask, name, pattern)
+            if exact is None or cv2.minMaxLoc(exact)[0] <= error:
+                return True
+        return False
+
+    def button_label_matches(self, frame: np.ndarray, name: str, center: Point) -> bool:
+        """Read white lettering against blue, allowing the button outline to anchor off-center."""
+        template = self._lookup(name)[0]
+        height, width = template.shape[:2]
+        half_w, half_h = min(26, width // 2), min(12, height // 2)
+        x, y = center
+        label = template[height // 2 - half_h:height // 2 + half_h,
+                         width // 2 - half_w:width // 2 + half_w, 2]
+        nearby = frame[max(0, y - half_h - 8):y + half_h + 8,
+                       max(0, x - half_w - 8):x + half_w + 8, 2]
+        if (not label.size or nearby.shape[0] < label.shape[0] or nearby.shape[1] < label.shape[1]
+                or label.min() == label.max()):
+            return False
+        scores = cv2.matchTemplate(nearby, label, cv2.TM_CCOEFF_NORMED)
+        return float(scores.max()) >= 0.78
+
     def find_template(
         self,
         frame: np.ndarray,
@@ -469,28 +677,74 @@ class OpenCvTemplateMatcher:
         hsv_frame: np.ndarray | None = None,
         search_region: BoundingBox | None = None,
         hsv_origin: Point = (0, 0),
+        *, gate_mask: np.ndarray | None = None, gate_integral: np.ndarray | None = None,
     ) -> list[MatchCandidate]:
         template, mask, pattern = self._lookup(template_name)
-        frame = _as_bgr(frame, "frame")
+        if not (isinstance(frame, np.ndarray) and frame.ndim == 2 and frame.size
+                and pattern.gray is not None and hsv_gate is None):
+            frame = _as_bgr(frame, "frame")
         frame, offset_x, offset_y = _search_crop(frame, template.shape[:2], search_region)
+        x, y = offset_x - hsv_origin[0], offset_y - hsv_origin[1]
         if hsv_frame is not None:
-            x, y = offset_x - hsv_origin[0], offset_y - hsv_origin[1]
             hsv_frame = hsv_frame[y:y + frame.shape[0], x:x + frame.shape[1]]
+        if gate_mask is not None:
+            gate_mask = gate_mask[y:y + frame.shape[0], x:x + frame.shape[1]]
+        if gate_integral is not None:
+            gate_integral = gate_integral[y:y + frame.shape[0] + 1, x:x + frame.shape[1] + 1]
         if template.shape[0] > frame.shape[0] or template.shape[1] > frame.shape[1]:
             return []
-        result = _match_template(frame, template, mask, template_name, pattern)
+        original = frame, offset_x, offset_y
+        screened = min(frame.shape[:2]) >= 96 and 0 < threshold <= 1
+        if (hsv_gate is None and pattern.header_mean is not None and frame.ndim == 3
+                and screened):
+            frame, dx, dy = _panel_score_crop(frame, template, pattern, threshold)
+            if not frame.size:
+                return []
+            offset_x += dx
+            offset_y += dy
+        if hsv_gate is not None and screened:
+            if gate_mask is None:
+                hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV) if hsv_frame is None else hsv_frame
+                gate_mask = hsv_ranges_mask(hsv, hsv_gate.ranges)
+            if gate_integral is None:
+                gate_integral = cv2.integral(gate_mask >> 7, sdepth=cv2.CV_32S)
+            result = _color_screened_scores(frame, template, mask, pattern, template_name,
+                                            threshold, min_distance, gate_integral,
+                                            hsv_gate.min_match_ratio)
+        else:
+            result = _match_template(frame, template, mask, template_name, pattern)
         if result is None:
             return []
         height, width = template.shape[:2]
         candidates: list[MatchCandidate] = []
-        for x, y in _local_minima_candidates(result, 1.0 - threshold, min_distance):
+        cutoff = 1 - threshold
+        positions = _local_minima_candidates(result, cutoff, min_distance)
+        if screened and (hsv_gate is not None or frame is not original[0]):
+            # OpenCV DFT rounding depends on crop size. Resolve threshold and ordering ties
+            # on the original score grid before choosing a position or confidence.
+            ordered = sorted(float(result[y, x]) for x, y in positions)
+            if (np.any(np.abs(result - cutoff) <= _PANEL_SCORE_ROUNDOFF)
+                    or any(b - a <= _PANEL_SCORE_ROUNDOFF for a, b in pairwise(ordered))):
+                frame, offset_x, offset_y = original
+                result = _match_template(frame, template, mask, template_name, pattern)
+                if result is None:
+                    return []
+                positions = _local_minima_candidates(result, cutoff, min_distance)
+        for x, y in positions:
             confidence = float(1.0 - result[y, x])
             if not np.isfinite(confidence):
                 continue
-            if hsv_gate is not None and not _check_hsv_gate(
-                frame, template, (x, y), mask, hsv_gate, hsv_frame=hsv_frame
-            ):
-                continue
+            if hsv_gate is not None:
+                if gate_mask is None:
+                    if not _check_hsv_gate(frame, template, (x, y), mask, hsv_gate, hsv_frame):
+                        continue
+                else:
+                    patch = gate_mask[y:y + height, x:x + width]
+                    matched = cv2.countNonZero(patch if mask is None else cv2.bitwise_and(
+                        patch, patch, mask=mask,
+                    ))
+                    if matched / pattern.active_pixels < hsv_gate.min_match_ratio:
+                        continue
             x, y = x + offset_x, y + offset_y
             center = (x + width // 2, y + height // 2)
             box = BoundingBox(x, y, x + width, y + height)
@@ -509,26 +763,75 @@ class OpenCvTemplateMatcher:
         search_region: BoundingBox | None = None,
     ) -> list[MatchCandidate]:
         """Convert the frame to HSV once when gating, and reuse it across templates."""
-        frame_bgr = _as_bgr(frame, "frame")
-        hsv_frame = None
+        if not (isinstance(frame, np.ndarray) and frame.ndim == 2 and frame.size
+                and hsv_gate is None):
+            frame = _as_bgr(frame, "frame")
+        colors = integral = None
         hsv_origin = (0, 0)
         if hsv_gate is not None and template_names:
-            pixels = frame_bgr
+            pixels = frame
             if search_region is not None:
                 sizes = [self._lookup(name)[0].shape for name in template_names]
                 support = (max(s[0] for s in sizes), max(s[1] for s in sizes))
-                pixels, x, y = _search_crop(frame_bgr, support, search_region)
+                pixels, x, y = _search_crop(frame, support, search_region)
                 if not pixels.size:
                     return []
                 hsv_origin = (x, y)
-            hsv_frame = cv2.cvtColor(pixels, cv2.COLOR_BGR2HSV)
+            colors = hsv_ranges_mask(cv2.cvtColor(pixels, cv2.COLOR_BGR2HSV), hsv_gate.ranges)
+            if min(pixels.shape[:2]) >= 96:
+                integral = cv2.integral(colors >> 7, sdepth=cv2.CV_32S)
 
         def one(name: str) -> list[MatchCandidate]:
             return self.find_template_candidates(
-                frame_bgr, name, threshold, min_distance, hsv_gate, hsv_frame=hsv_frame,
-                search_region=search_region, hsv_origin=hsv_origin,
+                frame, name, threshold, min_distance, hsv_gate, gate_mask=colors,
+                search_region=search_region, hsv_origin=hsv_origin, gate_integral=integral,
             )
 
+        return self._collect_candidates(template_names, one)
+
+    def color_gate_at(
+        self, frame: np.ndarray, name: str, center: Point, gate: HsvGate,
+    ) -> bool:
+        template, mask, _ = self._lookup(name)
+        height, width = template.shape[:2]
+        x, y = center[0] - width // 2, center[1] - height // 2
+        return x >= 0 and y >= 0 and _check_hsv_gate(frame, template, (x, y), mask, gate)
+
+    def find_box_candidates(
+        self, frame: np.ndarray, names: tuple[str, ...], threshold: float, min_distance: int,
+        gate: HsvGate, overlapping: BoundingBox | None, *, include_lids: bool = False,
+    ) -> list[MatchCandidate]:
+        pixels = _as_bgr(frame, "frame")
+        colors = hsv_ranges_mask(cv2.cvtColor(pixels, cv2.COLOR_BGR2HSV), gate.ranges)
+        integral = cv2.integral(colors >> 7, sdepth=cv2.CV_32S)
+        ratio = gate.min_match_ratio
+        minimum_color = min(ratio, max(0.23, ratio - _LID_COLOR_MARGIN)) if include_lids else ratio
+        if overlapping is not None and not any(
+            _possible_box_color(integral, template.shape[:2], pattern, minimum_color,
+                                overlapping) for template, _, pattern in map(self._lookup, names)
+        ):
+            return []
+
+        small = None
+        if include_lids and min(pixels.shape[:2]) >= 32 and pixels.dtype == np.uint8:
+            small = cv2.resize(cv2.cvtColor(pixels, cv2.COLOR_BGR2GRAY), None, fx=0.5, fy=0.5,
+                               interpolation=cv2.INTER_AREA)
+
+        def one(name: str) -> list[MatchCandidate]:
+            found = self.find_template_candidates(pixels, name, threshold, min_distance,
+                                                  gate, gate_mask=colors, gate_integral=integral)
+            if small is not None and name in ("box1", "box4"):
+                template, _, pattern = self._lookup(name)
+                if pattern.active_pixels == template.shape[0] * template.shape[1]:
+                    found.extend(_crate_lid_candidates(pixels, small, template, name, threshold,
+                                                       ratio, integral))
+            return found
+
+        return self._collect_candidates(names, one)
+
+    def _collect_candidates(
+        self, template_names: tuple[str, ...], one: Callable[[str], list[MatchCandidate]],
+    ) -> list[MatchCandidate]:
         # map() yields in template order and re-raises a worker's exception here, so the result and
         # the failure behaviour are exactly those of the sequential loop.
         per_template = (

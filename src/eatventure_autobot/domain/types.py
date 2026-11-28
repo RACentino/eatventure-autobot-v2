@@ -108,6 +108,12 @@ class MatchCandidate:
             raise ValueError(f"MatchCandidate.confidence must be in [0, 1], got {self.confidence}")
 
 
+class CrateLidCandidate(MatchCandidate):
+    """A borderline crate with visible lid slats that requires a second capture to open."""
+
+    __slots__ = ()
+
+
 @dataclass(frozen=True, slots=True)
 class TemplateExplanation:
     """The best raw match of one template in a frame with no threshold or gate applied — what the

@@ -1,6 +1,7 @@
 """Gameplay popup handling and state watchdog."""
 
 import logging
+import math
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -24,6 +25,7 @@ class _RecoveryMixin:
     _asset_frame_at: float | None
     _close_check_seconds: float
     _close_last_pos: Point | None
+    _close_motion: tuple[Point, float, float] | None = None
     _close_level_lock_until: float
     _close_streak: int
     _close_suppressed_until: float
@@ -67,22 +69,40 @@ class _RecoveryMixin:
             self._close_check_seconds += time.monotonic() - now
         if not found:
             self._close_last_pos, self._close_streak = None, 0
+            self._close_motion = None
             return False, frame
         target = found[0]
         x, y = target.center
-        last = self._close_last_pos
-        same_spot = last is not None and abs(last[0] - x) <= 3 and abs(last[1] - y) <= 3
-        if same_spot and self._close_streak >= config.max_consecutive_clicks:
+        motion = self._close_motion
+        previous = self._close_last_pos if motion is None else motion[0]
+        same_spot = (previous is not None
+                     and math.dist(previous, target.center) <= config.min_distance)
+        moving_timeout = False
+        if same_spot and (motion is not None or previous != target.center):
+            # A closing X slides before vanishing. Keep sampling so a distinct popup can win
+            # immediately; a shifted X must stay at one position for a whole settle interval.
+            observed_at = self._clock()
+            started = observed_at if motion is None else motion[1]
+            stable_since = observed_at if motion is None or previous != target.center else motion[2]
+            if previous != target.center or observed_at - stable_since < config.settle_delay:
+                self._close_motion = target.center, started, stable_since
+                moving_timeout = observed_at - started >= max(0.001, config.settle_delay) * (
+                    config.max_consecutive_clicks
+                )
+                if not moving_timeout:
+                    return True, None
+        self._close_motion = None
+        if same_spot and (moving_timeout or self._close_streak >= config.max_consecutive_clicks):
             self.context.close_suppressed += 1
-            self._close_last_pos, self._close_streak = None, 0
             self._close_suppressed_until = now + config.suppress_seconds
             logger.warning(
                 "Red X at (%d, %d) still there after %d taps; ignoring X's for %.0f s",
                 x,
                 y,
-                config.max_consecutive_clicks,
+                self._close_streak,
                 config.suppress_seconds,
             )
+            self._close_last_pos, self._close_streak = None, 0
             return False, None
         self._close_streak = self._close_streak + 1 if same_spot else 1
         self._close_last_pos = (x, y)

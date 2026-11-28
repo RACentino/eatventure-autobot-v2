@@ -284,7 +284,8 @@ def _run(config: BotConfig) -> None:
         _loop_wake.clear()
         if should_exit.is_set():
             return
-        delay: float | None = config.flow_timing.event_loop_interval
+        active_delay = config.flow_timing.event_loop_interval
+        delay: float | None = active_delay
         if toggle_requested.is_set():
             toggle_requested.clear()
             _toggle_bot(config)
@@ -295,7 +296,11 @@ def _run(config: BotConfig) -> None:
             cursor_log_requested.clear()
             _log_cursor()
         elif bot_instance is not None and bot_instance.running:
-            bot_instance.step()
+            if bot_instance.step():
+                if active_delay == 0:
+                    continue
+            else:
+                delay = active_delay or 0.001
         elif bot_instance is not None:
             bot_instance.poll_resume(lambda: _last_key_at)
             if not bot_instance.running:

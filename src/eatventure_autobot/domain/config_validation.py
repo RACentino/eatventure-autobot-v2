@@ -136,6 +136,7 @@ def validate_input_timing(config: InputTimingConfig) -> None:
 
 
 def validate_flow_timing(config: FlowTimingConfig) -> None:
+    _positive("event_loop_interval", config.event_loop_interval)
     if config.upgrades_before_stats < 1:
         raise ConfigError(
             f"upgrades_before_stats must be >= 1, got {config.upgrades_before_stats}"

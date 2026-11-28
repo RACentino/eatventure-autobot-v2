@@ -14,7 +14,7 @@ from eatventure_autobot.domain.config import BotConfig
 from eatventure_autobot.domain.errors import ObservationError
 from eatventure_autobot.domain.protocols import InputController
 from eatventure_autobot.domain.state import GameplayPhase, State, StationPanel
-from eatventure_autobot.domain.types import BoundingBox, MatchCandidate, Point, TemplateExplanation
+from eatventure_autobot.domain.types import BoundingBox, CrateLidCandidate, MatchCandidate, Point
 from eatventure_autobot.runtime.progress import ProgressLedger
 from eatventure_autobot.runtime.vision import GameVision, StationPanelRead
 from eatventure_autobot.state import transitions as flow
@@ -26,6 +26,12 @@ logger = logging.getLogger("eatventure_autobot.runtime.bot")
 # (ScrcpyRecoveryConfig.popup_early_exit). The matcher reports whole-pixel positions, so a settled
 # panel reads 0; 2 only absorbs a single sub-pixel rounding flip.
 _POPUP_STILL_PX = 2.0
+# Poll only during station opening. Equal mirror images skip template scoring.
+_OPENING_PANEL_POLL_SECONDS = 1.0 / 120
+# Full-size Level panels in the 360x780 recordings put the blue control at y=130..132.
+# Opening animations reached y=134..135; cropped panels take the ordinary settle path.
+_LEVEL_PANEL_SIZE = (149, 169)
+_LEVEL_CONTROL_Y = range(130, 133)
 _VIEWPORT_MAX_SETTLE_SAMPLES = 12
 _VIEWPORT_SETTLE_WAIT_BUDGET = 3.6  # Seconds of observation waits available to a moving camera.
 _VIEWPORT_REQUIRED_STILL_SAMPLES = 2
@@ -33,6 +39,23 @@ _VIEWPORT_MAX_PANEL_DISMISSALS = 2
 _VIEWPORT_FRESH_ENTRY_PROBES = 3
 _VIEWPORT_SAME_PANEL_IOU = 0.5
 _MIN_STATION_TARGET_Y = 300
+
+
+def _opening_control(
+    frame: np.ndarray, read: StationPanelRead,
+) -> tuple[BoundingBox, str, Point] | None:
+    bounds = read.bounds
+    control = read.unlock or read.upgrade
+    if (bounds is None or control is None or bounds.x_min <= 0 or bounds.y_min <= 0
+            or bounds.x_max >= frame.shape[1] or bounds.y_max >= frame.shape[0]):
+        return None
+    return bounds, control.template_name, control.center
+
+
+def _full_size_level_control(control: tuple[BoundingBox, str, Point]) -> bool:
+    bounds, _, point = control
+    size = bounds.x_max - bounds.x_min, bounds.y_max - bounds.y_min
+    return size == _LEVEL_PANEL_SIZE and point[1] - bounds.y_min in _LEVEL_CONTROL_Y
 
 
 class _ViewportError(ObservationError):
@@ -290,6 +313,14 @@ class _HandlersMixin:
             return State.OPEN_BOXES
         if self._config.strategy.enabled and self.context.target_viewport != self.context.viewport:
             return State.FIND_RED_ICONS
+        if isinstance(self._vision, GameVision) and not self._vision.confirm_faint_red_icon(
+            target, shifted=self._config.strategy.enabled,
+        ):
+            if self._config.strategy.enabled:
+                self.context.strategy_anchor = self.context.target_viewport = None
+                self._strategy_target_frame = None
+                return State.FIND_RED_ICONS
+            return flow.decide_click_red_icon(self.context, False)
         offset_x, offset_y = (
             (0, 0) if self._config.strategy.enabled else self._config.red_icon.offset
         )
@@ -298,12 +329,105 @@ class _HandlersMixin:
         # CHECK_UNLOCK already does the scrcpy settle when it opens.
         return flow.decide_click_red_icon(self.context, self._input.click(x, y))
 
-    def _handle_check_unlock(self) -> State:
-        if not self._settle_and_watch(self._config.scrcpy_recovery.action_settle_delay):
-            return State.CHECK_UNLOCK
+    def _opening_station_panel(self, duration: float) -> tuple[np.ndarray, StationPanelRead] | None:
+        """Confirm a newly opened station, then reuse the pixels that established readiness."""
+        deadline = self._clock() + duration
+        limit = self._config.capture_regions.max_search_y
+        observation = self._capture_first_asset_frame(self._config.window.height)
+        shape = observation.shape
+        previous: np.ndarray | None = None
+        signature: tuple[BoundingBox, str, Point] | None = None
+        moving = False
+        opened_here = False
+        settling_level = False
+        while not self._stop_requested.is_set():
+            sampled = self._clock()
+            frame = observation[:limit]
+            if observation.shape != shape:
+                return None
+            if sampled >= deadline:
+                if settling_level:
+                    return None
+                read = self._vision.read_station_panel(frame, prefer_unlock=True)
+                current = _opening_control(frame, read)
+                oversized = (opened_here and current is not None and read.upgrade is not None
+                             and not _full_size_level_control(current))
+                unsettled = (signature is not None and read.state == StationPanel.AFFORDABLE
+                             and (oversized or signature != current or (
+                                 moving and previous is not None and np.array_equal(previous, frame)
+                             )))
+                if not unsettled:
+                    break
+                if not opened_here or current is None or read.upgrade is None:
+                    return None
+                if signature != current and _full_size_level_control(current):
+                    # This fresh, full-size control gets the same pre-hold pair as one that
+                    # settled just before the deadline.
+                    break
+                # A late Level animation can cross the ordinary settle boundary. Keep its
+                # observations for one bounded confirmation instead of starting a new settle.
+                settling_level = True
+                deadline = sampled + 2 * self._config.strategy.target_observation_interval
+                previous, signature = frame.copy(), current
+                moving = True
+            wake = min(deadline, sampled + _OPENING_PANEL_POLL_SECONDS)
+            if previous is None or not np.array_equal(previous, frame):
+                if previous is not None and signature is not None:
+                    old = signature[0]
+                    region = np.s_[old.y_min - 1:old.y_max + 1, old.x_min - 1:old.x_max + 1]
+                    if (np.array_equal(previous[region], frame[region])
+                            and (not settling_level or _full_size_level_control(signature))):
+                        break  # Same complete panel and blur halo on a newly rendered view.
+                near = None if previous is None else self.context.strategy_anchor
+                read = self._vision.read_station_panel(
+                    frame, held_position=near, prefer_unlock=True,
+                )
+                if settling_level and read.upgrade is None:
+                    return None
+                if previous is None:
+                    opened_here = read.bounds is None
+                    if not opened_here:
+                        # The panel could predate our click. Keep the full settle.
+                        wake = deadline
+                current = _opening_control(frame, read)
+                if (previous is not None and read.upgrade is not None
+                        and current is not None and _full_size_level_control(current)):
+                    # HOLD verifies two positions before pressing. It can start now.
+                    break
+                if (current is not None and current == signature
+                        and (not settling_level or _full_size_level_control(current))):
+                    break
+                # Capture backends can reuse their buffers.
+                moving = signature is not None and current is not None and signature != current
+                previous, signature = frame.copy(), current
+            if not self._sleep(max(0.0, wake - self._clock())):
+                return None
+            observation = self._vision.capture()
+        else:
+            return None
+        if self._config.close_button.enabled and self._vision.find_close_buttons(observation):
+            return None
+        return frame, read
+
+    def _check_unlock_frame(self) -> tuple[np.ndarray, StationPanelRead | None] | None:
+        recovery = self._config.scrcpy_recovery
+        if (self._config.strategy.enabled and self._asset_frame is not None
+                and isinstance(self._vision, GameVision) and recovery.popup_early_exit
+                and recovery.popup_probe_interval == 0 and recovery.action_settle_delay > 0):
+            return self._opening_station_panel(recovery.action_settle_delay)
+        if not self._settle_and_watch(recovery.action_settle_delay):
+            return None
         frame = self._vision.capture(max_y=self._config.capture_regions.max_search_y)
-        if self._config.strategy.enabled:
-            read = self._vision.read_station_panel(frame, prefer_unlock=True)
+        read = (self._vision.read_station_panel(frame, prefer_unlock=True)
+                if self._config.strategy.enabled else None)
+        return frame, read
+
+    def _handle_check_unlock(self) -> State:
+        observation = self._check_unlock_frame()
+        if observation is None or self._stop_requested.is_set():
+            return State.CHECK_UNLOCK
+        frame, read = observation
+        if read is not None:
             if read.state == StationPanel.UNKNOWN:
                 if not self._sleep(self._config.strategy.target_observation_interval):
                     return State.CHECK_UNLOCK
@@ -738,8 +862,7 @@ class _HandlersMixin:
         # Consumed on every entry, even through the idle-click bail-out below, so it can't go stale.
         from_find = self.context.stats_from_find
         self.context.stats_from_find = False
-        # Verified v1 behavior: single-shot, no retry loop and no scrcpy-recovery here. This is
-        # also the one state where an idle-click failure does NOT retry itself.
+        # An idle-click failure leaves this state immediately.
         if not self._click_idle():
             return State.OPEN_BOXES
         frame = self._capture_first_asset_frame(self._config.capture_regions.extended_search_y)
@@ -749,7 +872,19 @@ class _HandlersMixin:
         if transition is not None:
             return transition
 
-        stats_seen = self._vision.stats_icon_seen(frame)
+        badge = self._vision.read_stats_badge(frame)
+        stats_seen = badge != "absent"
+        if badge == "pulse":
+            fresh = self._vision.capture()
+            transition = self._economy_level_transition(
+                fresh, button_max_y=self._config.capture_regions.max_search_y,
+            )
+            if transition is not None:
+                return transition
+            if self._vision.find_close_buttons(fresh):
+                return State.OPEN_BOXES
+            stats_seen = (not self._stop_requested.is_set() and self._input.is_target_foreground()
+                          and self._vision.stats_icon_seen(fresh, pulse=True))
         if not stats_seen:
             next_state = flow.decide_upgrade_stats(
                 self.context, flow.StatsIconObservation(False, False, from_find)
@@ -810,7 +945,7 @@ class _HandlersMixin:
         fast_mode = self._vision.fast_red_icon_mode if config.strategy.enabled else None
         if (transition := self._economy_level_transition(frame)) is not None:
             return transition
-        boxes = self._vision.find_boxes(frame)
+        boxes = self._boxes_to_open(frame)
         if not boxes and not after_scroll and config.scrcpy_recovery.enabled:
             # The retry capture may overwrite the first buffer. Remember only this pass's miss.
             empty = frame.copy() if config.strategy.enabled else None
@@ -821,7 +956,7 @@ class _HandlersMixin:
                         or frame.dtype != empty.dtype or not np.array_equal(frame, empty)):
                     if (transition := self._economy_level_transition(frame)) is not None:
                         return transition
-                    boxes = self._vision.find_boxes(frame)
+                    boxes = self._boxes_to_open(frame)
 
         if self._early_probe_pending:
             self._early_probe_pending = False
@@ -854,6 +989,13 @@ class _HandlersMixin:
             return State.FIND_RED_ICONS
         return next_state
 
+    def _boxes_to_open(
+        self, frame: np.ndarray, overlapping: BoundingBox | None = None,
+    ) -> list[MatchCandidate]:
+        if type(self._vision) is GameVision:
+            return self._vision.find_boxes(frame, overlapping=overlapping, include_lids=True)
+        return self._vision.find_boxes(frame)
+
     def _open_visible_boxes(
         self, boxes: list[MatchCandidate], box_search_y: int,
     ) -> tuple[int, State | None]:
@@ -877,15 +1019,20 @@ class _HandlersMixin:
             return 0, None
         opened = 0
         for index, box in enumerate(clickable):
-            if index:
+            lid = isinstance(box, CrateLidCandidate)
+            if index or lid:
                 frame = self._vision.capture(max_y=box_search_y)
-                if self._config.strategy.enabled and (
+                if (lid and self._config.close_button.enabled
+                        and self._vision.find_close_buttons(frame)):
+                    return opened, None
+                if (lid or self._config.strategy.enabled) and (
                     transition := self._economy_level_transition(frame)
                 ) is not None:
                     return opened, transition
-                fresh = self._vision.find_boxes(frame)
+                fresh = self._boxes_to_open(frame, overlapping=box.bounding_box)
                 refreshed = next((item for item in fresh
                                   if item.bounding_box.iou(box.bounding_box) > 0.2
+                                  and (not lid or math.dist(box.center, item.center) <= 5)
                                   and self._is_clickable(item.center)), None)
                 if refreshed is None:
                     continue
@@ -1041,6 +1188,26 @@ class _HandlersMixin:
             self.context.nl_route = "open"  # the Open-button route; see _end_unlock_sequence
         return next_state
 
+    def _transition_unlock_match(
+        self, frame: np.ndarray,
+    ) -> tuple[MatchCandidate | None, float | None]:
+        if type(self._vision) is GameVision:
+            raw = self._vision.raw_unlock_match(frame)
+            if raw is None:
+                return None, None
+            best = raw if raw.confidence >= self._config.thresholds.unlock else None
+            return best, raw.confidence
+        best = self._vision.find_unlock_button(frame).best
+        if best is not None:
+            return best, best.confidence
+        level = self._config.level_transition
+        final_attempt = self.context.wait_for_unlock_attempts + 1 >= level.unlock_search_attempts
+        if level.greyed_unlock_early_out or (final_attempt and self._config.measurement.detailed):
+            seen = self._vision.unlock_near_miss(frame)
+            if seen is not None:
+                return None, seen.confidence
+        return None, None
+
     def _handle_wait_for_unlock(self) -> State:
         level = self._config.level_transition
         # Only the first try of a sequence is timed: the dialog is already up on the retries.
@@ -1054,15 +1221,13 @@ class _HandlersMixin:
         # v1 captures the full window height here (no max_y limit) — distinct from CHECK_UNLOCK,
         # which uses the same "unlock" template against a max_search_y-limited frame.
         frame = self._vision.capture()
-        result = self._vision.find_unlock_button(frame)
-        if result.best is None or not self._is_clickable(result.best.center):
-            # The gate found nothing. Whether that is a greyed-out button (a raw match just under
-            # the gate, so more tries cannot help) decides if the retries are worth their ~1.3 s.
-            # One match only: it also feeds the miss line below.
-            seen = None
-            if result.best is None and level.greyed_unlock_early_out:
-                seen = self._vision.unlock_near_miss(frame)
-            greyed = seen is not None and seen.confidence >= level.greyed_unlock_min_conf
+        best, confidence = self._transition_unlock_match(frame)
+        report_score = self._config.measurement.detailed
+        if best is None or not self._is_clickable(best.center):
+            inspect_grey = best is None and level.greyed_unlock_early_out
+            greyed = inspect_grey and confidence is not None and (
+                confidence >= level.greyed_unlock_min_conf
+            )
             if not greyed:
                 self._sleep(level.unlock_search_interval)
             cut_short = greyed and self.context.wait_for_unlock_attempts + 1 < (
@@ -1073,13 +1238,13 @@ class _HandlersMixin:
             )
             if missed != State.WAIT_FOR_UNLOCK:  # attempts exhausted: back to the economy loop
                 self.context.nl_greyed_exits += cut_short
-                self._note_unlock_miss(frame, seen)
+                self._note_unlock_miss(confidence if report_score or inspect_grey else None)
                 self._end_unlock_sequence(completed=False)
             return (State.OPEN_BOXES
                     if missed == State.FIND_RED_ICONS and self.context.strategy_fresh_entry
                     else missed)
 
-        clicked = self._input.click(*result.best.center)
+        clicked = self._input.click(*best.center)
         next_state = flow.decide_wait_for_unlock(
             self.context, level, flow.WaitForUnlockObservation(True, clicked)
         )
@@ -1087,7 +1252,7 @@ class _HandlersMixin:
             self._sleep(level.unlock_settle_delay)
         if next_state != State.WAIT_FOR_UNLOCK:
             if not clicked:
-                self._note_unlock_miss(frame)
+                self._note_unlock_miss(confidence if report_score else None)
             self._end_unlock_sequence(completed=False)
         return (State.OPEN_BOXES
                 if next_state == State.FIND_RED_ICONS and self.context.strategy_fresh_entry
@@ -1618,19 +1783,15 @@ class _HandlersMixin:
         if completed:
             context.nl_done[route] = context.nl_done.get(route, 0) + 1
 
-    def _note_unlock_miss(
-        self, frame: np.ndarray, best: TemplateExplanation | None = None
-    ) -> None:
+    def _note_unlock_miss(self, confidence: float | None) -> None:
         self.context.nl_unlock_miss += 1
         # best_conf = the raw best `unlock` match, threshold not applied: low = nothing like the
         # button on screen, 0.85-0.90 = the button there but greyed out (cash or a requirement is
         # short). via = the way in (footer badge or Open button). Diagnostics only.
-        if best is None and self._config.measurement.detailed:
-            best = self._vision.unlock_near_miss(frame)
         logger.info(
             "New level: unlock button not found (miss %d, levels=%d, best_conf=%s) via=%s",
             self.context.nl_unlock_miss,
             self.context.total_levels_completed,
-            "-" if best is None else f"{best.confidence:.3f}",
+            "-" if confidence is None else f"{confidence:.3f}",
             self.context.nl_route or "-",
         )

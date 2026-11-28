@@ -66,10 +66,11 @@ class ScrcpyRecoveryConfig:
     box_delay: float = 0.0
     # Recheck a missing held station immediately. A repeated frame can release the hold early.
     upgrade_delay: float = 0.0
-    # CHECK_UNLOCK reads the panel once. Its 250 ms wait plus a red-X scan (when active, >= 15 ms)
-    # covers the earlier 265 ms opening. Dismissal also uses this wait (observed <= 178 ms).
+    # Station opening can finish early on verified pixels. The 250 ms fallback plus the
+    # popup scan covers the measured 265 ms opening. Dismissal also uses this timeout.
     action_settle_delay: float = 0.250
-    # Zero disables probing. Three station scans for early exit can cost more than the settle.
+    # A positive interval selects the historical diagnostic probe. Zero uses ordinary
+    # station-panel readiness in strategy mode.
     popup_probe_interval: float = 0.0
     popup_early_exit: bool = True
 
@@ -86,13 +87,13 @@ class ThresholdConfig:
     # accuracy instead.
     box: float = 0.930
     unlock: float = 0.905
-    new_level: float = 0.965
+    new_level: float = 0.950  # Dim Open scores 0.952. The lettering distinguishes it from Okay.
     # assets/redX.png masks the white X glyph plus 2 px of red face (249 px): a full-silhouette mask
     # let a flat red square (0.948) and a red "!" button (0.944) through. With the glyph mask the
     # true X scores >= 0.986 (captured frames, JPEG q40, noise, brightness), the best lookalike
     # 0.887 and the best real-frame false match 0.882, so 0.940 would have left >= 0.046 / 0.053.
-    # The value set now is 0.980: 0.006 under the weakest true X, 0.093 over the best lookalike.
-    close_button: float = 0.980
+    # Dim fly and renovation popups score 0.969. Keep the masked X, red-block and HSV checks.
+    close_button: float = 0.965
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,10 +274,8 @@ class FlowTimingConfig:
     # removed after live evidence showed it resetting the oscillating scroll search before it could
     # complete a widening sweep, actively preventing the progress it was meant to detect.
     state_stall_timeout_seconds: float = 13.5
-    # Idle-loop wake period after every step (also the hotkey poll and the stats-panel poll
-    # floor): the smallest nonzero wait. At ~2.4 steps/s it adds ~0.24% to run time; 0 would
-    # busy-spin a core while the bot is stopped or waiting for the event-count prompt.
-    event_loop_interval: float = 0.001
+    # Optional pause after successful active steps. Idle and recovery have their own waits.
+    event_loop_interval: float = 0.0
     # Strategy mode skips the idle click. The Open dialog has its own settle below.
     focus_settle_delay: float = 0.0
     # v1's STATE_DELAY: the settle after a completed upgrade-station hold's idle click and after
