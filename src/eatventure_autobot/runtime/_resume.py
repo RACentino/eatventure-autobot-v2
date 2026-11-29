@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from eatventure_autobot.domain.config import BotConfig
 from eatventure_autobot.domain.errors import CaptureError, WindowNotAvailableError
 from eatventure_autobot.domain.protocols import InputController, Notifier
-from eatventure_autobot.domain.state import GameplayPhase, PauseReason, State
+from eatventure_autobot.domain.state import PauseReason, State
 from eatventure_autobot.domain.types import Point
 from eatventure_autobot.runtime.game_recovery import GameLauncher
 from eatventure_autobot.runtime.progress import ProgressLedger
@@ -228,8 +228,7 @@ class _ResumeMixin:
         self._back_off_repair(watch)
         watch.launch_at = watch.repair_at
         if ok:
-            self.context.gameplay_phase = GameplayPhase.FIRST
-            self.context.strategy_endpoint = None
+            self.context.reset_station_strategy()
             self.context.relaunches += 1
             # Watch for readiness on every poll; give the new process time to appear before
             # another confirmed absence can authorize a retry.

@@ -45,6 +45,9 @@ class FlowContext:
     strategy_stationary_count: int = 0  # negative while confirming the opposite edge on a sweep
     strategy_reanchored: bool = False
     strategy_reacquiring: bool = False  # establish the phase edge again after an empty pass
+    strategy_failed_passes: int = 0
+    strategy_watching: bool = False
+    strategy_edge_verified: bool = False
     strategy_pan_after_miss: bool = False
     station_progress_at: float = 0.0
     strategy_unknown_panels: int = 0
@@ -185,6 +188,17 @@ class FlowContext:
         self.maxed_positions.clear()
         self.upgrade_station_pos = None
         self.successful_red_icon_rows.clear()
+
+    def reset_station_strategy(self) -> None:
+        self.invalidate_viewport()
+        self.gameplay_phase = GameplayPhase.FIRST
+        self.strategy_endpoint = None
+        self.strategy_seek = True
+        self.strategy_edge_verified = False
+        self.strategy_scrolls = self.strategy_stationary_count = self.strategy_failed_passes = 0
+        self.strategy_watching = self.strategy_reacquiring = self.strategy_reanchored = False
+        self.strategy_pan_after_miss = self.strategy_short_last_reframe = False
+        self.strategy_unknown_panels = self.strategy_fresh_entry = 0
 
     def reset_search_cycle(self) -> None:
         """Verified transcription of _reset_search_cycle(): the search-flow reset only. It

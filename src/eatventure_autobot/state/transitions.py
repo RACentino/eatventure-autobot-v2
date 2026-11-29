@@ -451,13 +451,7 @@ def confirm_restaurant(context: FlowContext, start_visible: bool) -> bool:
     context.total_levels_completed += 1
     context.idle_scrolls = 0
     context.reset_search_cycle()
-    context.invalidate_viewport()
-    context.strategy_endpoint = None
-    context.gameplay_phase = GameplayPhase.FIRST
-    context.strategy_seek = True
-    context.strategy_scrolls = context.strategy_stationary_count = 0
-    context.strategy_reanchored = False
-    context.strategy_reacquiring = context.strategy_pan_after_miss = False
+    context.reset_station_strategy()
     return True
 
 
@@ -508,10 +502,9 @@ def strategy_target(
     )]
     if not remaining:
         return None
+    if context.strategy_expected_last is not None:
+        return station_at_projection(remaining, context.strategy_expected_last)
     if context.gameplay_phase == GameplayPhase.LAST:
-        expected = context.strategy_expected_last
-        if expected is not None:
-            return station_at_projection(remaining, expected)
         unbuilt = [c for c in remaining if not c.template_name.startswith("stationBuilt")]
         remaining = unbuilt or remaining
 
@@ -540,6 +533,7 @@ def observe_station(context: FlowContext, panel: StationPanel) -> None:
             or context.strategy_anchor is None):
         return
     context.maxed_positions.add(context.strategy_anchor)
+    context.strategy_edge_verified = False
     context.strategy_endpoint = None
     if context.gameplay_phase == GameplayPhase.FIRST:
         context.gameplay_phase = GameplayPhase.LAST

@@ -8,6 +8,7 @@ from collections.abc import Callable
 from threading import Event
 from typing import TYPE_CHECKING, NamedTuple
 
+import cv2
 import numpy as np
 
 from eatventure_autobot.domain.config import BotConfig
@@ -58,6 +59,33 @@ def _full_size_level_control(control: tuple[BoundingBox, str, Point]) -> bool:
     return size == _LEVEL_PANEL_SIZE and point[1] - bounds.y_min in _LEVEL_CONTROL_Y
 
 
+def _station_name_ink(frame: np.ndarray, panel: BoundingBox) -> np.ndarray | None:
+    """Read the name line of the calibrated Level panel, excluding the level and stars."""
+    width, height = _LEVEL_PANEL_SIZE
+    if panel.y_max - panel.y_min != height:
+        return None  # Unlock dialogs have a different layout.
+    left = panel.x_max - width if panel.x_min == 0 else panel.x_min
+    # The right of the header sometimes contains effects from a MAX celebration.
+    name = frame[panel.y_min + 25:panel.y_min + 35,
+                 max(0, left + width // 10):min(panel.x_max, left + width * 4 // 5)]
+    ink: np.ndarray = name.max(axis=2) < 220
+    rows, cols = np.nonzero(ink)
+    if len(rows) < 12 or len(np.unique(rows)) < 5 or ink.all():
+        return None
+    return ink[rows.min():rows.max() + 1, cols.min():cols.max() + 1]
+
+
+def _same_name(first: np.ndarray | None, second: np.ndarray | None) -> bool:
+    if first is None or second is None:
+        return False
+    if any(abs(a - b) > 2 for a, b in zip(first.shape, second.shape, strict=True)):
+        return False
+    # Compression and subpixel placement can shift the edge of a glyph by one pixel.
+    search = np.pad(first.astype(np.uint8), 2)
+    score = cv2.matchTemplate(search, second.astype(np.uint8), cv2.TM_CCORR_NORMED)
+    return float(score.max()) >= 0.92
+
+
 class _ViewportError(ObservationError):
     """Bounded viewport readiness failure, separate from unrelated detector failures."""
 
@@ -99,6 +127,12 @@ class _HandlersMixin:
     _strategy_target_frame: np.ndarray | None
     _strategy_endpoint_frame: np.ndarray | None = None
     _station_landing: _StationLanding | None = None
+    _station_tap: tuple[int, Point] | None = None
+    _station_name: np.ndarray | None = None
+    _first_max_name: np.ndarray | None = None
+    _strategy_edge_frame: np.ndarray | None = None
+    _station_watch_target: MatchCandidate | None = None
+    _station_watch_frame: np.ndarray | None = None
     _stop_requested: Event
 
     if TYPE_CHECKING:  # annotation only: nothing here exists at runtime
@@ -313,6 +347,14 @@ class _HandlersMixin:
             return State.OPEN_BOXES
         if self._config.strategy.enabled and self.context.target_viewport != self.context.viewport:
             return State.FIND_RED_ICONS
+        if self._config.strategy.enabled:
+            self._station_tap = None
+            world = self._capture_first_asset_frame(self._config.window.height)
+            if (target.center != self.context.strategy_anchor
+                    or not self._same_station_view(self._strategy_target_frame, world)
+                    or self._localization_panel_bounds(world) is not None):
+                return State.FIND_RED_ICONS
+            self._strategy_target_frame = world.copy()
         if isinstance(self._vision, GameVision) and not self._vision.confirm_faint_red_icon(
             target, shifted=self._config.strategy.enabled,
         ):
@@ -327,7 +369,10 @@ class _HandlersMixin:
         x, y = target.center[0] + offset_x, target.center[1] + offset_y
         # Verified v1 behavior: a plain click() (with its post-click delay), not precise_click();
         # CHECK_UNLOCK already does the scrcpy settle when it opens.
-        return flow.decide_click_red_icon(self.context, self._input.click(x, y))
+        clicked = self._input.click(x, y)
+        if clicked and self._config.strategy.enabled:
+            self._station_tap = self.context.viewport, target.center
+        return flow.decide_click_red_icon(self.context, clicked)
 
     def _opening_station_panel(self, duration: float) -> tuple[np.ndarray, StationPanelRead] | None:
         """Confirm a newly opened station, then reuse the pixels that established readiness."""
@@ -446,8 +491,7 @@ class _HandlersMixin:
                     self.context.red_icons.clear()
                     self.context.upgrade_station_pos = None
                     self._strategy_target_frame = None
-                    if (self.context.gameplay_phase == GameplayPhase.LAST
-                            and self.context.strategy_endpoint is None):
+                    if self.context.gameplay_phase in (GameplayPhase.FIRST, GameplayPhase.LAST):
                         self.context.strategy_seek = True
                 return State.FIND_RED_ICONS
             if panel == StationPanel.MAX:
@@ -488,6 +532,8 @@ class _HandlersMixin:
         if self._config.strategy.enabled:
             read = self._vision.read_station_panel(frame)
             panel = self._observe_strategy_panel(frame, read)
+            if panel == StationPanel.UNKNOWN and self.context.strategy_anchor is not None:
+                return State.FIND_RED_ICONS
             if panel != StationPanel.AFFORDABLE:
                 self.context.stats_from_find = True
                 return State.UPGRADE_STATS
@@ -548,6 +594,7 @@ class _HandlersMixin:
             ),
         )
         panel_observation = None
+        reacquire = False
         transition = None
         if held:
             if hold_started is not None:
@@ -558,11 +605,12 @@ class _HandlersMixin:
                     frame, button_max_y=self._config.capture_regions.max_search_y,
                 )
                 read = self._vision.read_station_panel(frame)
-                if read.state == StationPanel.LOCKED:
-                    # A verified upgrade was affordable before the hold and is now locked.
-                    self.context.station_progress_at = self._clock()
-                if transition is None or read.state != StationPanel.UNKNOWN:
-                    self._observe_strategy_panel(frame, read)
+                if transition is None:
+                    observed = self._observe_strategy_panel(frame, read)
+                    reacquire = (observed == StationPanel.UNKNOWN
+                                 and self.context.strategy_anchor is not None)
+                    if observed == StationPanel.LOCKED and self._station_tap is not None:
+                        self.context.station_progress_at = self._clock()
                 panel_observation = (frame, read)
         post_ok = (
             held
@@ -576,30 +624,58 @@ class _HandlersMixin:
             self._config.flow_timing,
             flow.UpgradeHoldObservation(True, True, held, post_ok, verified_position=target),
         )
-        return transition or next_state
+        return transition or (State.FIND_RED_ICONS if reacquire else next_state)
 
     def _observe_strategy_panel(
         self, frame: np.ndarray, read: StationPanelRead | None = None,
     ) -> StationPanel:
-        panel = self._vision.station_panel(frame) if read is None else read.state
+        if read is None:
+            read = self._vision.read_station_panel(frame)
+        panel, bounds = read.state, read.bounds
         context = self.context
-        context.strategy_unknown_panels = (
-            context.strategy_unknown_panels + 1 if panel == StationPanel.UNKNOWN else 0
-        )
-        if context.strategy_unknown_panels >= self._config.upgrade_station.search_attempts:
-            raise ObservationError("Station panel remained UNKNOWN; retry localization")
-        if (panel in (StationPanel.AFFORDABLE, StationPanel.LOCKED)
-                and context.gameplay_phase in (GameplayPhase.FIRST, GameplayPhase.LAST)
-                and context.strategy_endpoint is None and context.strategy_anchor is not None
-                and context.target_viewport == context.viewport
-                and self._strategy_target_frame is not None):
-            context.strategy_endpoint = context.strategy_anchor
-            self._strategy_endpoint_frame = self._strategy_target_frame.copy()
-        if (panel == StationPanel.MAX and context.strategy_anchor is not None
-                and context.target_viewport == context.viewport):
+        anchor = context.strategy_anchor
+        tapped = (anchor is not None and context.target_viewport == context.viewport
+                  and self._station_tap == (context.viewport, anchor))
+        if tapped or panel == StationPanel.MAX or context.strategy_endpoint is not None:
+            attached = (tapped and bounds is not None and anchor is not None
+                        and bounds.x_min <= anchor[0] <= bounds.x_max
+                        and abs(anchor[1] - bounds.y_max) <= self._config.red_icon.fast_min_distance
+                        and self._same_station_view(self._strategy_target_frame, frame))
+            name = _station_name_ink(frame, bounds) if attached and bounds is not None else None
+            if (not attached or (self._station_name is not None
+                                 and not _same_name(self._station_name, name))
+                    or (panel == StationPanel.MAX and name is None)):
+                panel = StationPanel.UNKNOWN
+            elif (panel == StationPanel.MAX and self._station_name is None
+                  and context.gameplay_phase != GameplayPhase.REVERSE_MIDDLE
+                  and not _same_name(self._first_max_name, name)):
+                # Another clear world and successful tap must independently reopen it.
+                self._first_max_name = name
+                panel = StationPanel.UNKNOWN
+            elif panel != StationPanel.UNKNOWN:
+                if name is not None:
+                    self._station_name = name
+                context.strategy_failed_passes = 0
+
+        if panel == StationPanel.UNKNOWN:
+            self._station_tap = None
+            context.strategy_unknown_panels += 1
+            if context.strategy_unknown_panels >= self._config.upgrade_station.search_attempts:
+                raise ObservationError("Station panel remained UNKNOWN; retry localization")
+            return panel
+
+        context.strategy_unknown_panels = 0
+        if panel == StationPanel.MAX:
             context.station_progress_at = self._clock()
-        flow.observe_station(context, panel)
+            flow.observe_station(context, panel)
+            self._station_tap = self._station_name = self._first_max_name = None
         return panel
+
+    def _same_station_view(self, before: np.ndarray | None, after: np.ndarray) -> bool:
+        if before is None:
+            return False
+        height = min(before.shape[0], after.shape[0])
+        return self._vision.viewport_still(before[:height], after[:height]) is True
 
     def _verify_upgrade_station_round(
         self, *, frame: np.ndarray | None = None, near: Point | None = None,
@@ -1179,6 +1255,7 @@ class _HandlersMixin:
         clicked = self._input.click(*result.best.center)
         if clicked:
             if fresh_restaurant:
+                self.context.reset_station_strategy()
                 self.context.strategy_fresh_entry = _VIEWPORT_FRESH_ENTRY_PROBES
             self._sleep(level.settle_delay)
         next_state = flow.decide_transition_level(
@@ -1272,9 +1349,9 @@ class _HandlersMixin:
         result = self._vision.find_city_continue(frame)
         if result.best is None or not self._input.click(*result.best.center):
             return False
-        self.context.strategy_fresh_entry = (
-            _VIEWPORT_FRESH_ENTRY_PROBES if self._config.strategy.enabled else 0
-        )
+        if self._config.strategy.enabled:
+            self.context.reset_station_strategy()
+            self.context.strategy_fresh_entry = _VIEWPORT_FRESH_ENTRY_PROBES
         self._sleep(self._config.level_transition.settle_delay)
         return True
 
@@ -1387,24 +1464,33 @@ class _HandlersMixin:
         try:
             return self._strategy_locate(frame)
         except _StationSearchSpent as exc:
-            return self._retry_station_pass(str(exc))
+            return self._retry_station_pass(str(exc), frame)
 
-    def _retry_station_pass(self, reason: str) -> State:
+    def _retry_station_pass(self, reason: str, frame: np.ndarray | None = None) -> State:
         context = self.context
-        logger.info("Station search retry phase=%s gestures=%d station_progress_age_s=%.1f "
-                    "reason=%s", context.gameplay_phase.value, context.strategy_scrolls,
-                    self._clock() - context.station_progress_at, reason)
-        edge_count = context.strategy_stationary_count if context.strategy_seek else 0
-        if not context.strategy_seek and context.strategy_stationary_count >= 2:
-            edge_count = -2  # Empty inward edge. Turn back on the next drag.
+        if context.strategy_watching:
+            return State.UPGRADE_STATS
+        context.strategy_failed_passes += 1
+        context.strategy_watching = context.strategy_failed_passes >= 2
+        if context.strategy_watching:
+            if frame is None:
+                frame = self._strategy_target_frame
+            self._station_watch_frame = None if frame is None else frame.copy()
+            target = flow.current_red_icon_target(context)
+            landing = self._station_landing
+            if target is None and landing is not None and landing.viewport == context.viewport:
+                target = flow.strategy_target(context, landing.targets)
+            self._station_watch_target = self._watch_candidate(target)
+        logger.info("Station search %s phase=%s gestures=%d station_progress_age_s=%.1f reason=%s",
+                    "watch" if context.strategy_watching else "retry", context.gameplay_phase.value,
+                    context.strategy_scrolls, self._clock() - context.station_progress_at, reason)
         context.invalidate_viewport()
-        context.strategy_seek = True
-        context.strategy_scrolls = 0
-        context.strategy_stationary_count = edge_count
-        context.strategy_reacquiring = True
+        context.strategy_seek = context.strategy_reacquiring = True
+        context.strategy_pan_after_miss = False
+        context.strategy_scrolls = context.strategy_stationary_count = 0
         if self._progress is not None:
             self._progress.checkpoint("active")
-        return State.FIND_RED_ICONS  # fresh New Level / city check before economy work or a probe
+        return State.FIND_RED_ICONS
 
     def _strategy_sweep_direction(self) -> int:
         context = self.context
@@ -1534,7 +1620,7 @@ class _HandlersMixin:
         if (current_target.center[1] < _MIN_STATION_TARGET_Y
                 or not self._is_clickable(current_target.center)):
             return self._reframe_strategy_target(frame, current_target.center)
-        self._strategy_target_frame = frame
+        self._strategy_target_frame = frame.copy()
         context.strategy_anchor = current_target.center
         context.red_icons = [current_target]
         context.current_red_icon_index = 0
@@ -1609,8 +1695,18 @@ class _HandlersMixin:
                 and (renovation := self._candidate_renovation_footer(ready_frame)) is not None):
             return renovation
         context = self.context
+        self._station_tap = None
+        if context.strategy_watching:
+            return self._watch_station(ready_frame)
+        if (context.strategy_unknown_panels and context.strategy_anchor is not None
+                and context.strategy_endpoint is not None):
+            # Keep the tap point excluded during dismissal. Now require fresh endpoint markers.
+            context.strategy_anchor = context.target_viewport = None
+            context.red_icons.clear()
+            context.upgrade_station_pos = None
+            context.strategy_seek = True
         if context.strategy_pan_after_miss:
-            direction = 1 if context.gameplay_phase == GameplayPhase.FIRST else -1
+            direction = -1 if context.gameplay_phase == GameplayPhase.FIRST else 1
             moved = self._strategy_scroll(direction, ready_frame)
             if moved is None:
                 return State.FIND_RED_ICONS
@@ -1624,26 +1720,25 @@ class _HandlersMixin:
         fresh_entry = (context.strategy_fresh_entry > 0
                        and context.gameplay_phase == GameplayPhase.FIRST)
         context.strategy_fresh_entry = context.strategy_fresh_entry - 1 if fresh_entry else 0
-        prefer_visible = (not self._config.strategy.camera_edge_checks_first
-                          and context.gameplay_phase == GameplayPhase.FIRST)
         observation = self._observe_station_targets(
-            ready_frame, fresh_entry=fresh_entry, prefer_visible=prefer_visible,
+            ready_frame, fresh_entry=fresh_entry, prefer_visible=False,
         )
         if observation is None:
             return State.FIND_RED_ICONS
         if isinstance(observation, State):
             return observation
         fresh, target = observation
-        if (target is None and context.strategy_reacquiring and context.strategy_seek
-                and context.strategy_stationary_count >= 2
-                and context.strategy_endpoint is not None):
-            # The saved endpoint also missed at the proven edge. Rank fresh observations here.
-            context.strategy_endpoint = None
-            self._strategy_endpoint_frame = None
-            return State.FIND_RED_ICONS
-        if target is not None and context.strategy_endpoint is not None:
-            # The saved world frame identifies the endpoint even after a recovery invalidates
-            # the old camera edge. Reaching that edge again could move it out of view.
+        if (target is not None and context.gameplay_phase == GameplayPhase.FIRST
+                and context.strategy_seek and context.strategy_endpoint is None
+                and not self._config.strategy.camera_edge_checks_first
+                and not self._same_station_view(ready_frame, fresh)):
+            target = None
+            context.strategy_stationary_count = 0
+        if context.strategy_seek and context.strategy_stationary_count >= 2:
+            context.strategy_edge_verified = True
+            self._strategy_edge_frame = fresh.copy()
+        if (target is not None and context.strategy_endpoint is not None
+                and not context.strategy_reacquiring):
             context.strategy_seek = False
         if fresh_entry:
             if target is None:
@@ -1652,21 +1747,59 @@ class _HandlersMixin:
             context.strategy_fresh_entry = 0
             context.strategy_seek = False
             logger.info("Fresh FIRST verified across observations; skipping camera sweep")
-        if (prefer_visible and context.strategy_seek and not fresh_entry and target is not None
-                and self._vision.viewport_still(ready_frame, fresh) is not True):
-            target = None
-            context.strategy_stationary_count = 0
-            logger.info("Visible station camera not yet stable; continuing bounded sweep")
         if context.strategy_seek and not fresh_entry:
-            next_state = self._seek_station_edge(prefer_visible and target is not None, fresh)
+            next_state = self._seek_station_edge(fresh)
             if next_state is not None:
                 return next_state
         if target is None:
             if context.strategy_expected_last is not None:
                 if context.state_attempt >= self._config.upgrade_station.search_attempts:
-                    return self._retry_last_reframe("projected target remained unobservable")
+                    return self._retry_last_reframe("projected target remained unobservable", fresh)
                 return State.FIND_RED_ICONS
             return self._scroll_for_missing_station(fresh)
+        return self._select_station(fresh, target)
+
+    def _watch_candidate(self, target: MatchCandidate | None) -> MatchCandidate | None:
+        if (target is None or target.center[1] < _MIN_STATION_TARGET_Y
+                or not self._is_clickable(target.center)):
+            return None
+        return target
+
+    def _watch_station(self, frame: np.ndarray) -> State:
+        context = self.context
+        context.stats_from_find = True
+        previous = self._station_watch_frame
+        if previous is not None and np.array_equal(previous, frame):
+            return State.UPGRADE_STATS
+        self._station_watch_frame = frame.copy()
+        if (context.strategy_endpoint is None and (not context.strategy_edge_verified
+                or not self._same_station_view(self._strategy_edge_frame, frame))):
+            return State.UPGRADE_STATS
+        observation = self._observe_station_targets(frame, fresh_entry=False, prefer_visible=True)
+        if isinstance(observation, State):
+            return observation
+        if observation is None:
+            return State.FIND_RED_ICONS
+        fresh, target = observation
+        if not self._same_station_view(frame, fresh):
+            return State.UPGRADE_STATS
+        target = self._watch_candidate(target)
+        last, self._station_watch_target = self._station_watch_target, target
+        if (previous is None or target is None or (last is not None
+                and target.template_name == last.template_name
+                and math.dist(target.center, last.center) < ROW_DEDUPE_DISTANCE)):
+            return State.UPGRADE_STATS
+        context.strategy_watching = context.strategy_seek = False
+        return self._select_station(fresh, target)
+
+    def _select_station(self, fresh: np.ndarray, target: MatchCandidate) -> State:
+        context = self.context
+        if context.strategy_endpoint is None:
+            self._station_name = self._first_max_name = None
+        if context.gameplay_phase != GameplayPhase.REVERSE_MIDDLE:
+            # Keep the most recent confirmed projection as the next displacement reference.
+            context.strategy_endpoint = target.center
+            self._strategy_endpoint_frame = fresh.copy()
         if target.center[1] < _MIN_STATION_TARGET_Y or not self._is_clickable(target.center):
             # Leave room above the station for a complete Level/MAX panel below the HUD.
             return self._reframe_strategy_target(fresh, target.center)
@@ -1680,7 +1813,7 @@ class _HandlersMixin:
         context.strategy_anchor = target.center
         context.target_viewport = context.viewport
         context.red_icons = [target]
-        self._strategy_target_frame = fresh
+        self._strategy_target_frame = fresh.copy()
         context.current_red_icon_index = 0
         if context.gameplay_phase == GameplayPhase.LAST:
             logger.info("Selected LAST station at %s (%s)", target.center, target.template_name)
@@ -1691,55 +1824,46 @@ class _HandlersMixin:
 
     def _reframe_strategy_target(self, frame: np.ndarray, point: Point) -> State:
         context = self.context
-        last = context.gameplay_phase == GameplayPhase.LAST
-        if last and context.strategy_scrolls >= self._config.strategy.viewport_limit:
-            return self._retry_last_reframe("reframe gesture limit reached")
+        endpoint = context.gameplay_phase != GameplayPhase.REVERSE_MIDDLE
+        if endpoint and context.strategy_scrolls >= self._config.strategy.viewport_limit:
+            return self._retry_last_reframe("reframe gesture limit reached", frame)
+        frame = frame.copy()
         moved = self._strategy_scroll(
-            -1, frame, shorter=last and context.strategy_short_last_reframe,
+            -1, frame, shorter=endpoint and context.strategy_short_last_reframe,
         )
         if moved is None:
+            if (endpoint and not self._stop_requested.is_set()
+                    and self._input.is_target_foreground()):
+                return self._retry_last_reframe("repositioning did not complete", frame)
             return State.FIND_RED_ICONS
-        if last:
+        if endpoint:
             if not moved:
-                return self._retry_last_reframe("camera did not move")
+                return self._retry_last_reframe("camera did not move", frame)
             after = self._vision.capture(max_y=frame.shape[0])
             shift = self._vision.viewport_translation(frame, after)
             if shift is None or abs(shift[0]) >= ROW_DEDUPE_DISTANCE or shift[1] <= 0:
-                return self._retry_last_reframe("camera displacement could not be verified")
+                return self._retry_last_reframe("camera displacement could not be verified", after)
             context.strategy_expected_last = (point[0] + shift[0], point[1] + shift[1])
+            context.strategy_endpoint = context.strategy_expected_last
+            self._strategy_endpoint_frame = after.copy()
             context.strategy_seek = False
         return State.UPGRADE_STATS
 
-    def _retry_last_reframe(self, reason: str) -> State:
-        context = self.context
-        context.invalidate_viewport()
-        context.strategy_seek = True
-        context.strategy_scrolls = context.strategy_stationary_count = 0
-        # Shorter drags preserve overlap for tracking. Retry the full drag if the short one fails.
-        context.strategy_short_last_reframe = not context.strategy_short_last_reframe
-        context.stats_from_find = context.scan_boxes_after_scroll = True
-        logger.warning(
-            "Retrying LAST from the bottom edge (%s); next reframe is %s",
-            reason, "half distance" if context.strategy_short_last_reframe else "full distance",
-        )
+    def _retry_last_reframe(self, reason: str, frame: np.ndarray) -> State:
+        self.context.strategy_short_last_reframe = True
+        self._retry_station_pass(reason, frame)
+        self.context.stats_from_find = self.context.scan_boxes_after_scroll = True
         return State.UPGRADE_STATS
 
-    def _seek_station_edge(
-        self, visible_target: bool, frame: np.ndarray | None = None,
-    ) -> State | None:
+    def _seek_station_edge(self, frame: np.ndarray) -> State | None:
         context = self.context
-        if visible_target:
-            context.strategy_seek = False
-            logger.info("Stable visible %s station selected before camera sweep",
-                        context.gameplay_phase.value)
-            return None
         if context.strategy_stationary_count >= 2:
             context.strategy_seek = False
             context.strategy_scrolls = context.strategy_stationary_count = 0
             return None
         edge_direction = -1 if context.gameplay_phase == GameplayPhase.FIRST else 1
         # Verify a possible endpoint before the sweep reverses away from it.
-        approach_edge = context.strategy_stationary_count in (1, -2)
+        approach_edge = context.strategy_reacquiring or context.strategy_stationary_count in (1, -2)
         direction = edge_direction if approach_edge else self._strategy_sweep_direction()
         count = context.strategy_stationary_count
         moved = self._strategy_scroll(direction, frame)

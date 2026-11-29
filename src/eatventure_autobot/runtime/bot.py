@@ -17,7 +17,6 @@ from eatventure_autobot.domain.errors import CaptureError, ObservationError, Win
 from eatventure_autobot.domain.protocols import InputController, Notifier
 from eatventure_autobot.domain.state import (
     X_LOCKED_STATES,
-    GameplayPhase,
     PauseReason,
     State,
     StationPanel,
@@ -284,18 +283,17 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
                 self._manual_stop_requested.clear()
             if not self._prepare_start(report=report):
                 return False
-            phase = GameplayPhase.FIRST if report else self.context.gameplay_phase
             if self._manual_stop_requested.is_set() or self._stop_requested.is_set():
                 return False
             self._device_check_at = 0.0  # Verify the selected app before the first input.
             self._running.set()
             if report:
-                self.context.strategy_endpoint = None
+                self.context.reset_station_strategy()
+            else:
+                self.context.invalidate_viewport()
+                self.context.strategy_seek = True
+                self.context.strategy_pan_after_miss = False
             self.pause_reason = None
-            self.context.invalidate_viewport()
-            self.context.gameplay_phase = phase
-            self.context.strategy_seek = True
-            self.context.strategy_reacquiring = self.context.strategy_pan_after_miss = False
             if report or self.context.station_progress_at == 0.0:
                 self.context.station_progress_at = self._clock()
             self.context.strategy_scrolls = self.context.strategy_stationary_count = 0
@@ -388,6 +386,7 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
 
             popup_handled, observed = self._dismiss_popup()
             if popup_handled:
+                self._station_tap = None
                 return True
 
             return self._run_state_handler(observed)
@@ -416,17 +415,12 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
             self._step_lock.release()
 
     def _retry_station_localization(self, error: ObservationError) -> bool:
-        if not self.context.strategy_pan_after_miss:
-            logger.warning("Retrying station localization in gameplay: %s", error)
         self._input.release_left_button()
-        self.context.invalidate_viewport()
         self.context.strategy_unknown_panels = 0
-        self.context.strategy_seek = True
-        self.context.strategy_stationary_count = 0
-        self.context.strategy_pan_after_miss = True
+        self.state = self._retry_station_pass(str(error))
+        self.context.strategy_pan_after_miss = not self.context.strategy_watching
         self._strategy_target_frame = None
         self._station_landing = None
-        self.state = State.FIND_RED_ICONS
         self.context.state_attempt = 1
         return (self._sleep(self._config.strategy.target_observation_interval)
                 and self.running and not self._stop_requested.is_set())
@@ -444,6 +438,9 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
             self._state_seconds[previous_state] += time.monotonic() - started
             self._state_calls[previous_state] += 1
         self._last_handled_state = previous_state
+        if next_state not in (State.CHECK_UNLOCK, State.SEARCH_UPGRADE_STATION,
+                              State.HOLD_UPGRADE_STATION):
+            self._station_tap = None
         if previous_state in X_LOCKED_STATES:
             # Avoid dismissing a restaurant dialog that still owns the next UI action.
             self._close_level_lock_until = max(
