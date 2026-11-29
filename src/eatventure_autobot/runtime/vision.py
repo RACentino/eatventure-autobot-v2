@@ -7,7 +7,7 @@ import logging
 import math
 import time
 from dataclasses import dataclass
-from functools import lru_cache, reduce
+from functools import cached_property, lru_cache, reduce
 from itertools import groupby
 from typing import Literal
 
@@ -444,6 +444,24 @@ class GameVision:
     def raw_unlock_match(self, frame: np.ndarray) -> MatchCandidate | None:
         return self._find_one(frame, UNLOCK_TEMPLATE, 0.0).best
 
+    @cached_property
+    def _cash_coin(self) -> np.ndarray | None:
+        price_button = cv2.imread(str(self._config.paths.assets_dir / "unlock.png"))
+        if price_button is None or price_button.shape[:2] != (80, 140):
+            return None
+        return price_button[39:55, 33:49].copy()
+
+    def cash_coin_visible(self, frame: np.ndarray, panel: BoundingBox) -> bool:
+        coin = self._cash_coin
+        if coin is None:
+            return False
+        x, y = panel.x_min, panel.y_min
+        price = frame[y + 30:y + 73, x + 8:x + 94]
+        if price.shape[:2] != (43, 86):
+            return False
+        # Recorded enabled cards score 0.011–0.016. The same cards without gold exceed 0.32.
+        return float(cv2.matchTemplate(price, coin, cv2.TM_SQDIFF_NORMED).min()) <= 0.04
+
     def find_upgrade_station(
         self, frame: np.ndarray, threshold: float | None = None,
         search_region: BoundingBox | None = None,
@@ -769,8 +787,15 @@ class GameVision:
             frame, outline=outline,
         )
 
+    def unbuilt_station_targets(self, frame: np.ndarray) -> list[MatchCandidate]:
+        """Dashed build slots from both detectors, excluding built stations and upgrade arrows."""
+        outline = _station_outline(frame)
+        return (self.positional_station_targets(frame, outline=outline, footprints_only=True)
+                + self.station_targets(frame, outline=outline, footprints_only=True))
+
     def positional_station_targets(
         self, frame: np.ndarray, *, outline: np.ndarray | None = None,
+        footprints_only: bool = False,
     ) -> list[MatchCandidate]:
         """Template-independent footprints and arrow shapes, ordered by world position."""
         bottom = self._world_bottom(frame)
@@ -796,8 +821,9 @@ class GameVision:
                     target = self._positional_footprint(frame, mask, box, bottom)
                     if target is not None:
                         candidates.append(target)
-        row_tops = tuple(sorted({target.bounding_box.y_min for target in candidates}))
-        candidates.extend(self._positional_arrows(hsv, bottom, row_tops))
+        if not footprints_only:
+            row_tops = tuple(sorted({target.bounding_box.y_min for target in candidates}))
+            candidates.extend(self._positional_arrows(hsv, bottom, row_tops))
         targets: list[MatchCandidate] = []
         tolerance = self._config.red_icon.fast_min_distance
         for target in candidates:
@@ -924,6 +950,7 @@ class GameVision:
 
     def station_targets(
         self, frame: np.ndarray, *, outline: np.ndarray | None = None,
+        footprints_only: bool = False,
     ) -> list[MatchCandidate]:
         """Station click points from footprints or the existing arrow-to-station offset."""
         config = self._config.strategy
@@ -931,7 +958,8 @@ class GameVision:
         bottom = self._world_bottom(frame)
         if bottom <= _WORLD_SEARCH_TOP:
             return []
-        markers = [name for name in config.marker_templates if name in self._loaded]
+        markers = [name for name in config.marker_templates if name in self._loaded
+                   and (not footprints_only or name.startswith("stationMarker"))]
         targets: list[MatchCandidate] = []
         if markers:
             # Translucent dashed borders keep their local contrast across floor colours.
@@ -965,6 +993,8 @@ class GameVision:
                             continue
                     targets.append(candidate)
             targets = self._matcher.suppress_overlaps(targets, 0.3)
+        if footprints_only:
+            return targets
         offset_x, offset_y = self._config.red_icon.offset
         margin = self._config.red_icon.fast_min_distance
         region = BoundingBox(-offset_x - margin, _WORLD_SEARCH_TOP - offset_y - margin,

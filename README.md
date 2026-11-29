@@ -44,9 +44,8 @@ managed-launch path.
 Start the bot with the commands below; it selects the device before adopting or launching scrcpy.
 See [candidate validation](VALIDATION.md) for the calibration and throughput gates. The default strategy
 selects a FIRST station, then a LAST station, then works through the intermediate stations in
-reverse order. A confirmed MAX advances the phase. Normal runs save confirmed progress and recovery events. Set
-`EATVENTURE_DETAILED=1` to enable per-state timings, boost sampling, candidate accounting, and
-diagnostic scans. The progress report labels essential-mode records as having partial timing.
+reverse order. A verified MAX advances the phase. Normal runs save confirmed restaurant clears,
+city boundaries and time spent playing, recovering or paused.
 
 When a station is being located, a visible red upgrade arrow gets the next free tap ahead of
 scrolling, crates, or stats. FIRST picks the highest eligible arrow, breaking ties to the left.
@@ -118,6 +117,37 @@ The November 19 timings were accepted for this implementation: five confirmed re
 46.08, 76.55, 129.21, 135.70 and 121.35 seconds (101.78-second average). A sixth used another
 352.71 seconds before manual takeover, for 14 minutes 21.59 seconds overall; its completion was
 not confirmed. These results do not establish a complete-city average or 48/72-hour reliability.
+
+### Measure normal sessions
+
+Run `python tools/progress.py` from the project directory to see confirmed restaurants per city,
+per active hour, per available hour and in the preceding 24 hours. An available hour includes
+active play and connected technical recovery. A personal takeover keeps prior clears and ends the
+current city timing sample. The report also counts complete cities per active hour, per available
+hour and in the preceding 24 hours. Full cities run from one verified Welcome to the next.
+
+To compare station orders during ordinary play, start the usual launcher with a label for the
+equipment you are actually wearing. Use the same label while the equipment stays the same.
+
+```bash
+EATVENTURE_STATION_ORDER=compare EATVENTURE_LOADOUT="my usual gear" eatventure-autobot
+```
+
+The bot alternates at verified city boundaries. The cash-relief order permits one attempt per
+restaurant after the named FIRST station shows two cash locks separated by a stats and worker
+pass. It can buy the ordinary cash Unlock of a nearby visible footprint, then returns to FIRST.
+Manual starts in the middle of a restaurant wait for an observed arrival before trying a detour.
+
+The report compares six pairs from the same build, matching the sequence of observed station MAX
+counts and sampled boost exposure. It shows the timing goals and asks for a check of equipment,
+wrong inputs and false clears before recommending an order. Select a proven order explicitly with
+`EATVENTURE_STATION_ORDER=strict` or `EATVENTURE_STATION_ORDER=cash-relief`.
+
+Set `EATVENTURE_PROFILE=1` for a normal session to log cumulative wall seconds and seconds per
+confirmed clear for capture, matching, device checks, waits, input, persistence and recovery.
+Hold time is split by the latest observed control state. Each confirmation and shutdown writes a
+ranked summary to `logs/bot.log`. `EATVENTURE_DETAILED=1` enables additional diagnostic scans and
+per-state timings.
 
 ## Configuration
 

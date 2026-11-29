@@ -451,7 +451,7 @@ def confirm_restaurant(context: FlowContext, start_visible: bool) -> bool:
     context.total_levels_completed += 1
     context.idle_scrolls = 0
     context.reset_search_cycle()
-    context.reset_station_strategy()
+    context.reset_station_strategy(observed_arrival=True)
     return True
 
 

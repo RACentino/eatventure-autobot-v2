@@ -5,7 +5,12 @@ literal field declarations."""
 import os
 from pathlib import Path
 
-from eatventure_autobot.domain.config import BotConfig, MeasurementConfig, PathsConfig
+from eatventure_autobot.domain.config import (
+    BotConfig,
+    MeasurementConfig,
+    PathsConfig,
+    StrategyConfig,
+)
 from eatventure_autobot.domain.config_validation import validate_bot_config
 from eatventure_autobot.notifier.telegram import load_telegram_config_from_env
 
@@ -21,7 +26,12 @@ def build_paths_config(project_root: Path) -> PathsConfig:
 def build_default_config(project_root: Path) -> BotConfig:
     config = BotConfig(
         paths=build_paths_config(project_root),
-        measurement=MeasurementConfig(detailed=os.getenv("EATVENTURE_DETAILED") == "1"),
+        strategy=StrategyConfig(order_mode=os.getenv("EATVENTURE_STATION_ORDER", "strict")),
+        measurement=MeasurementConfig(
+            loadout=os.getenv("EATVENTURE_LOADOUT", "").strip() or "unknown",
+            detailed=os.getenv("EATVENTURE_DETAILED") == "1",
+            profile=os.getenv("EATVENTURE_PROFILE") == "1",
+        ),
         telegram=load_telegram_config_from_env(),
     )
     validate_bot_config(config)

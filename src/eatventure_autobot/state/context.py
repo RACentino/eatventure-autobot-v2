@@ -7,7 +7,7 @@ via reset_run)."""
 from collections import deque
 from dataclasses import dataclass, field
 
-from eatventure_autobot.domain.state import GameplayPhase
+from eatventure_autobot.domain.state import CashDetour, GameplayPhase
 from eatventure_autobot.domain.types import MatchCandidate, Point
 
 # Verified from both repos' red-icon priority bookkeeping: remember at most 24 productive rows,
@@ -40,6 +40,7 @@ class FlowContext:
     viewport: int = 0
     target_viewport: int | None = None
     strategy_seek: bool = True
+    cash_detour: CashDetour = CashDetour.INACTIVE
     strategy_fresh_entry: int = 0  # remaining localization probes at a confirmed arrival
     strategy_scrolls: int = 0
     strategy_stationary_count: int = 0  # negative while confirming the opposite edge on a sweep
@@ -61,7 +62,6 @@ class FlowContext:
     transition_departed: bool = False
     transition_confirmations: int = 0
     transition_started: float = 0.0
-    city_seen: bool = False
     red_icons: list[MatchCandidate] = field(default_factory=list)
     current_red_icon_index: int = 0
     successful_red_icon_rows: deque[int] = field(
@@ -189,9 +189,10 @@ class FlowContext:
         self.upgrade_station_pos = None
         self.successful_red_icon_rows.clear()
 
-    def reset_station_strategy(self) -> None:
+    def reset_station_strategy(self, *, observed_arrival: bool = False) -> None:
         self.invalidate_viewport()
         self.gameplay_phase = GameplayPhase.FIRST
+        self.cash_detour = CashDetour.READY if observed_arrival else CashDetour.INACTIVE
         self.strategy_endpoint = None
         self.strategy_seek = True
         self.strategy_edge_verified = False

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from eatventure_autobot.domain.config import BotConfig
 from eatventure_autobot.domain.errors import CaptureError, WindowNotAvailableError
 from eatventure_autobot.domain.protocols import InputController, Notifier
-from eatventure_autobot.domain.state import PauseReason, State
+from eatventure_autobot.domain.state import CashDetour, PauseReason, State
 from eatventure_autobot.domain.types import Point
 from eatventure_autobot.runtime.game_recovery import GameLauncher
 from eatventure_autobot.runtime.progress import ProgressLedger
@@ -79,12 +79,19 @@ class _ResumeMixin:
 
         def _bind_existing_mirror(self) -> bool: ...
 
-    def _arm_resume(self, reason: str) -> None:
+    def _personal_takeover(self) -> None:
+        self.context.cash_detour = CashDetour.INACTIVE
+        if self._progress is not None:
+            self._progress.checkpoint("manual")
+
+    def _arm_resume(self, reason: str, *, takeover: bool = False) -> None:
         """Arm only after losing the environment or the selected Android game."""
         if self._manual_stop_requested.is_set() or self.pause_reason == PauseReason.DISCONNECTED:
             return
         self.pause_reason = PauseReason.RECOVERY
-        if self._progress is not None:
+        if takeover:
+            self._personal_takeover()
+        elif self._progress is not None:
             self._progress.checkpoint("recovery")
         now = self._clock()
         self._resume = _ResumeWatch(reason, now, now, now, now)
@@ -118,6 +125,9 @@ class _ResumeMixin:
             watch.key_activity = last_key_at if callable(last_key_at) else None
             key_at = last_key_at() if callable(last_key_at) else last_key_at
             watch.activity_at = max(watch.activity_at, key_at)
+            if (watch.activity_at > watch.since and
+                    now - watch.activity_at < self._config.resume.idle_seconds):
+                self._personal_takeover()
             if now >= watch.check_at:
                 self._check_resume(watch, now, key_at)
         except CaptureError:
@@ -147,6 +157,9 @@ class _ResumeMixin:
         if not config.enabled or self._manual_stop_requested.is_set() or self._resume is not watch:
             return
         launcher = self._launcher
+        if (quiet and self._phone_game_foreground is True and self._progress is not None
+                and self._progress.category == "manual" and ready):
+            self._progress.checkpoint("recovery")
         if not ready or (launcher is not None and not launcher.mirror_bound()):
             if not quiet or now < watch.repair_at or not self._desktop_idle(watch):
                 return
@@ -178,8 +191,13 @@ class _ResumeMixin:
             if self._resume is not watch or self._manual_stop_requested.is_set():
                 return
             if self._phone_game_foreground is False:
-                if now >= watch.launch_at and launcher.game_exited():
-                    self._launch_exited_game(watch, launcher)
+                if now >= watch.launch_at:
+                    if launcher.game_exited():
+                        if quiet and self._progress is not None:
+                            self._progress.checkpoint("recovery")
+                        self._launch_exited_game(watch, launcher)
+                    else:
+                        self._personal_takeover()
                 return
             if self._phone_game_foreground is not True:
                 return

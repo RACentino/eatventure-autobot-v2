@@ -21,6 +21,15 @@ class StationPanel(Enum):
     UNKNOWN = "unknown"
 
 
+class CashDetour(Enum):
+    INACTIVE = auto()
+    READY = auto()
+    FIRST_LOCK = auto()
+    STATS_CHECKED = auto()
+    ECONOMY_CHECKED = auto()
+    DUE = auto()
+
+
 class BoostLevel(Enum):
     X48 = "x48"
     X480 = "x480"

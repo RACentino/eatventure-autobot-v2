@@ -74,8 +74,9 @@ def build_bot(config: BotConfig) -> EatventureBot:
         config.paths.logs_dir / "progress.json", identity, revision=revision,
         config=fingerprint, loadout=config.measurement.loadout,
         candidate=config.measurement.candidate, detailed=config.measurement.detailed,
+        order_mode=config.strategy.order_mode,
     )
-    return EatventureBot(
+    bot = EatventureBot(
         config,
         vision,
         input_controller,
@@ -85,6 +86,11 @@ def build_bot(config: BotConfig) -> EatventureBot:
         desktop_notifier=notify_desktop,
         progress=progress,
     )
+    if config.measurement.profile:
+        from eatventure_autobot.runtime.profiling import profile_session
+
+        profile_session(bot, progress)
+    return bot
 
 
 # --- hotkeys ------------------------------------------------------------------------------

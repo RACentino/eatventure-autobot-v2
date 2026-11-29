@@ -14,9 +14,9 @@ import numpy as np
 from eatventure_autobot.domain.config import BotConfig
 from eatventure_autobot.domain.errors import ObservationError
 from eatventure_autobot.domain.protocols import InputController
-from eatventure_autobot.domain.state import GameplayPhase, State, StationPanel
+from eatventure_autobot.domain.state import CashDetour, GameplayPhase, State, StationPanel
 from eatventure_autobot.domain.types import BoundingBox, CrateLidCandidate, MatchCandidate, Point
-from eatventure_autobot.runtime.progress import ProgressLedger
+from eatventure_autobot.runtime.progress import BOOST_SAMPLE_INTERVAL_S, ProgressLedger
 from eatventure_autobot.runtime.vision import GameVision, StationPanelRead
 from eatventure_autobot.state import transitions as flow
 from eatventure_autobot.state.context import ROW_DEDUPE_DISTANCE, FlowContext, LevelMark
@@ -125,12 +125,14 @@ class _HandlersMixin:
     _vision: GameVision
     context: FlowContext
     _progress: ProgressLedger | None
+    _next_boost_sample: float = 0.0
     _strategy_target_frame: np.ndarray | None
     _strategy_endpoint_frame: np.ndarray | None = None
     _station_landing: _StationLanding | None = None
     _queued_station_arrow: MatchCandidate | None = None
     _station_tap: tuple[int, Point] | None = None
     _station_name: np.ndarray | None = None
+    _measured_station_names: list[np.ndarray]
     _first_max_name: np.ndarray | None = None
     _strategy_edge_frame: np.ndarray | None = None
     _station_watch_target: MatchCandidate | None = None
@@ -291,8 +293,7 @@ class _HandlersMixin:
             return State.FIND_RED_ICONS
         regions = self._config.capture_regions
         frame = self._capture_first_asset_frame(regions.extended_search_y)
-        if self._config.measurement.detailed and self._progress is not None:
-            self._progress.checkpoint(boost=self._vision.boost_level(frame))
+        self._sample_boost(frame, detailed=True)
         if self._handle_city_arrival(frame):
             return State.FIND_RED_ICONS
         # v1 checks the newLevel button against a frame limited to max_search_y, distinct from the
@@ -342,6 +343,15 @@ class _HandlersMixin:
                 self.context, flow.RedIconScanObservation(False, True, ())
             )
         return None
+
+    def _sample_boost(self, frame: np.ndarray, *, detailed: bool = False) -> None:
+        if self._progress is not None and (
+            (detailed and self._config.measurement.detailed) or
+            (self._config.strategy.order_mode == "compare"
+             and self._clock() >= self._next_boost_sample)
+        ):
+            self._progress.checkpoint(boost=self._vision.boost_level(frame))
+            self._next_boost_sample = self._clock() + BOOST_SAMPLE_INTERVAL_S
 
     def _handle_click_red_icon(self) -> State:
         target = flow.current_red_icon_target(self.context)
@@ -532,6 +542,8 @@ class _HandlersMixin:
             if panel == StationPanel.MAX:
                 return State.UPGRADE_STATS
             if panel == StationPanel.LOCKED:
+                if self.context.cash_detour == CashDetour.DUE:
+                    return State.FIND_RED_ICONS
                 self.context.stats_from_find = True
                 return State.UPGRADE_STATS
             unlock = read.unlock
@@ -704,9 +716,29 @@ class _HandlersMixin:
             return panel
 
         context.strategy_unknown_panels = 0
+        if (tapped and self._station_name is not None
+                and context.gameplay_phase == GameplayPhase.FIRST
+                and context.cash_detour != CashDetour.INACTIVE
+                and (self._config.strategy.order_mode == "cash-relief" or
+                     (self._config.strategy.order_mode == "compare" and self._progress is not None
+                      and self._progress.station_order == "cash-relief"))):
+            if panel == StationPanel.LOCKED:
+                if context.cash_detour == CashDetour.READY:
+                    context.cash_detour = CashDetour.FIRST_LOCK
+                elif context.cash_detour == CashDetour.ECONOMY_CHECKED:
+                    context.cash_detour = CashDetour.DUE
+            elif panel == StationPanel.AFFORDABLE:
+                context.cash_detour = CashDetour.READY
         if panel == StationPanel.MAX:
             context.station_progress_at = self._clock()
+            new_station = anchor is not None and anchor not in context.maxed_positions
             flow.observe_station(context, panel)
+            name = self._station_name
+            if (new_station and anchor in context.maxed_positions and self._progress is not None
+                    and name is not None
+                    and not any(_same_name(name, seen) for seen in self._measured_station_names)):
+                self._measured_station_names.append(name)
+                self._progress.station_maxed()
             self._station_tap = self._station_name = self._first_max_name = None
         return panel
 
@@ -925,6 +957,7 @@ class _HandlersMixin:
             frame = self._vision.capture(max_y=max(
                 regions.upgrade_station_search_y, regions.extended_search_y, regions.box_search_y,
             ))
+            self._sample_boost(frame)
             fast_mode = self._vision.fast_red_icon_mode
             if (visible_view is not None and visible_view[1] == fast_mode
                     and visible_view[0].dtype == frame.dtype
@@ -979,6 +1012,23 @@ class _HandlersMixin:
         transition = self._economy_level_transition(frame, button_max_y=button_max_y)
         return transition or self._select_visible_arrow(frame)
 
+    def _economy_pass_frame(
+        self, frame: np.ndarray, stage: CashDetour, *, button_max_y: int | None = None,
+    ) -> tuple[np.ndarray, State | None]:
+        transition = self._economy_priority(frame, button_max_y=button_max_y)
+        if transition is not None or self.context.cash_detour != stage:
+            return frame, transition
+        if self._vision.city_arrival(frame) or self._vision.find_close_buttons(frame):
+            return frame, State.FIND_RED_ICONS
+        world = self._dismiss_station_panel(frame)
+        if world is None:
+            return frame, State.FIND_RED_ICONS
+        if world is not frame:
+            if self._vision.city_arrival(world) or self._vision.find_close_buttons(world):
+                return world, State.FIND_RED_ICONS
+            return world, self._economy_priority(world, button_max_y=button_max_y)
+        return world, None
+
     def _handle_upgrade_stats(self) -> State:
         # Consumed on every entry, even through the idle-click bail-out below, so it can't go stale.
         from_find = self.context.stats_from_find
@@ -987,8 +1037,9 @@ class _HandlersMixin:
         if not self._click_idle():
             return State.OPEN_BOXES
         frame = self._capture_first_asset_frame(self._config.capture_regions.extended_search_y)
-        transition = self._economy_priority(
-            frame, button_max_y=self._config.capture_regions.max_search_y,
+        self._sample_boost(frame)
+        frame, transition = self._economy_pass_frame(
+            frame, CashDetour.FIRST_LOCK, button_max_y=self._config.capture_regions.max_search_y,
         )
         if transition is not None:
             return transition
@@ -1007,6 +1058,9 @@ class _HandlersMixin:
             stats_seen = (not self._stop_requested.is_set() and self._input.is_target_foreground()
                           and self._vision.stats_icon_seen(fresh, pulse=True))
         if not stats_seen:
+            if (self.context.cash_detour == CashDetour.FIRST_LOCK
+                    and not self._stop_requested.is_set() and self._input.is_target_foreground()):
+                self.context.cash_detour = CashDetour.STATS_CHECKED
             next_state = flow.decide_upgrade_stats(
                 self.context, flow.StatsIconObservation(False, False, from_find)
             )
@@ -1032,7 +1086,9 @@ class _HandlersMixin:
                 up_duration=self._config.stats_upgrade.mouse_up_duration,
                 check_forbidden=False,
             ):
-                self._click_idle()
+                dismissed = self._click_idle()
+                if dismissed and self.context.cash_detour == CashDetour.FIRST_LOCK:
+                    self.context.cash_detour = CashDetour.STATS_CHECKED
             else:
                 logger.warning("Stats upgrade spam-click failed at %s", targets.stats_upgrade_pos)
         return flow.decide_upgrade_stats(
@@ -1064,7 +1120,9 @@ class _HandlersMixin:
         if config.measurement.detailed:
             self._record_box_scan()
         fast_mode = self._vision.fast_red_icon_mode if config.strategy.enabled else None
-        if (transition := self._economy_priority(frame)) is not None:
+        self._sample_boost(frame)
+        frame, transition = self._economy_pass_frame(frame, CashDetour.STATS_CHECKED)
+        if transition is not None:
             return transition
         boxes = self._boxes_to_open(frame)
         if not boxes and not after_scroll and config.scrcpy_recovery.enabled:
@@ -1075,7 +1133,8 @@ class _HandlersMixin:
                 if (empty is None or self._config is not config
                         or self._vision.fast_red_icon_mode != fast_mode
                         or frame.dtype != empty.dtype or not np.array_equal(frame, empty)):
-                    if (transition := self._economy_priority(frame)) is not None:
+                    frame, transition = self._economy_pass_frame(frame, CashDetour.STATS_CHECKED)
+                    if transition is not None:
                         return transition
                     boxes = self._boxes_to_open(frame)
 
@@ -1097,6 +1156,9 @@ class _HandlersMixin:
         )
         if renovation is not None:
             return renovation
+        if (self.context.cash_detour == CashDetour.STATS_CHECKED and (not boxes or opened)
+                and not self._stop_requested.is_set() and self._input.is_target_foreground()):
+            self.context.cash_detour = CashDetour.ECONOMY_CHECKED
         if self.context.box_guard_trips != trips:
             logger.warning(
                 "Box loop guard: %s box passes without a scroll or upgrade; %s. "
@@ -1300,7 +1362,10 @@ class _HandlersMixin:
         clicked = self._input.click(*result.best.center)
         if clicked:
             if fresh_restaurant:
-                self.context.reset_station_strategy()
+                if self._progress is not None:
+                    self._progress.restaurant_entered()
+                self._measured_station_names.clear()
+                self.context.reset_station_strategy(observed_arrival=True)
                 self.context.strategy_fresh_entry = _VIEWPORT_FRESH_ENTRY_PROBES
             self._sleep(level.settle_delay)
         next_state = flow.decide_transition_level(
@@ -1384,18 +1449,20 @@ class _HandlersMixin:
         if self._vision.city_arrival(frame):
             self._continue_city(frame)
             return True
-        self.context.city_seen = False
         return False
 
     def _continue_city(self, frame: np.ndarray) -> bool:
-        if self._progress is not None and not self.context.city_seen:
-            self._progress.city_boundary()
-        self.context.city_seen = True
         result = self._vision.find_city_continue(frame)
-        if result.best is None or not self._input.click(*result.best.center):
+        if result.best is None:
             return False
+        if self._progress is not None:
+            self._progress.city_boundary(verified=True)
+        if not self._input.click(*result.best.center):
+            return False
+        if self._progress is not None:
+            self._progress.city_continued()
         if self._config.strategy.enabled:
-            self.context.reset_station_strategy()
+            self.context.reset_station_strategy(observed_arrival=True)
             self.context.strategy_fresh_entry = _VIEWPORT_FRESH_ENTRY_PROBES
         self._sleep(self._config.level_transition.settle_delay)
         return True
@@ -1403,10 +1470,13 @@ class _HandlersMixin:
     def _handle_confirm_restaurant(self) -> State:
         probe_started = self._clock()
         frame = self._vision.capture()
-        if self._config.measurement.detailed and self._progress is not None:
-            self._progress.checkpoint(boost=self._vision.boost_level(frame))
+        self._sample_boost(frame, detailed=True)
         city = self._handle_city_arrival(frame)
-        if flow.confirm_restaurant(self.context, not city and self._vision.restaurant_start(frame)):
+        start_visible = not city and self._vision.restaurant_start(frame)
+        if start_visible and self._progress is not None:
+            self._progress.restaurant_entered()
+        if flow.confirm_restaurant(self.context, start_visible):
+            self._measured_station_names.clear()
             self.context.station_progress_at = self._clock()
             self.context.strategy_fresh_entry = (
                 _VIEWPORT_FRESH_ENTRY_PROBES if self._config.strategy.enabled else 0
@@ -1722,7 +1792,7 @@ class _HandlersMixin:
         self, frame: np.ndarray, *, fresh_entry: bool, prefer_visible: bool,
     ) -> tuple[np.ndarray, MatchCandidate | None] | State | None:
         context = self.context
-        landing, self._station_landing = self._station_landing, None
+        self._station_landing = None
         can_confirm = (
             not context.strategy_seek or fresh_entry or context.strategy_stationary_count >= 2
             or context.strategy_endpoint is not None
@@ -1731,11 +1801,11 @@ class _HandlersMixin:
             return frame, None
 
         observed_at = self._clock()
-        if (landing is not None and landing.arrow is None and landing.viewport == context.viewport
-                and np.array_equal(landing.frame, frame)):
-            views = [landing.targets]
-        else:
-            views = [self._strategy_targets(frame)]
+        config = self._config
+        mode = self._vision.fast_red_icon_mode
+        selection = (context.viewport, context.gameplay_phase, context.strategy_endpoint)
+        native = type(self._vision) is GameVision
+        views = [self._strategy_targets(frame)]
         if not can_confirm and not views[0]:
             return frame, None
 
@@ -1749,6 +1819,8 @@ class _HandlersMixin:
         # Two of three views reject transient effects while allowing one occluded observation.
         fresh = frame
         for _ in range(2):
+            # Capture adapters may refill the very array they returned on the last read.
+            pixels = fresh.copy() if native else None
             remaining = self._config.strategy.target_observation_interval - (
                 self._clock() - observed_at)
             if not self._sleep(max(0.0, remaining)):
@@ -1759,9 +1831,16 @@ class _HandlersMixin:
                 return renovation
             if self._localization_panel_bounds(fresh) is not None:
                 return None
+            if (self._config is not config or self._vision.fast_red_icon_mode != mode
+                    or (context.viewport, context.gameplay_phase, context.strategy_endpoint)
+                    != selection):
+                return None
             if len(views) == 2 and not any(views):
                 return fresh, None  # A third view alone cannot confirm a station.
-            views.append(self._strategy_targets(fresh))
+            if pixels is not None and pixels.dtype == fresh.dtype and np.array_equal(pixels, fresh):
+                views.append(views[-1])
+            else:
+                views.append(self._strategy_targets(fresh))
             if len(views) != 2 or not views[0]:
                 continue
             if sorted(
@@ -1778,10 +1857,93 @@ class _HandlersMixin:
                     if target == latest:
                         return fresh, target
         target = confirmed_target()
-        if (context.strategy_watching and context.gameplay_phase != GameplayPhase.REVERSE_MIDDLE
-                and target not in views[-1]):
-            return fresh, None  # A returning endpoint must still be visible.
+        if context.strategy_watching and target not in views[-1]:
+            return fresh, None  # A returning station must still be visible.
         return fresh, target
+
+    def _cash_unlock(
+        self, frame: np.ndarray, footprint: Point,
+    ) -> tuple[BoundingBox, Point] | None:
+        read = self._vision.read_station_panel(frame, prefer_unlock=True)
+        control = _opening_control(frame, read)
+        if read.state != StationPanel.AFFORDABLE or read.unlock is None or control is None:
+            return None
+        panel, _, point = control
+        # Full native cash Unlock. The blue Level button is also a strong template match.
+        if ((panel.x_max - panel.x_min, panel.y_max - panel.y_min) != (147, 88)
+                or abs(point[0] - (panel.x_min + 73)) > 2
+                or not 40 <= point[1] - panel.y_min <= 43
+                or abs(footprint[0] - point[0]) > 16
+                or not 0 <= footprint[1] - panel.y_max <= 36):
+            return None
+        if not self._is_clickable(point) or not self._vision.cash_coin_visible(frame, panel):
+            return None
+        return panel, point
+
+    def _try_cash_detour(self, frame: np.ndarray) -> None:
+        context = self.context
+        origin = context.strategy_endpoint
+        # Consume even a failed attempt. Preserve FIRST's saved world projection and name.
+        context.cash_detour = CashDetour.INACTIVE
+        context.strategy_anchor = context.target_viewport = None
+        context.red_icons.clear()
+        context.upgrade_station_pos = None
+        self._strategy_target_frame = self._station_tap = self._queued_station_arrow = None
+        if (origin is None or self._station_name is None
+                or context.gameplay_phase != GameplayPhase.FIRST
+                or not self._same_station_view(self._strategy_endpoint_frame, frame)):
+            return
+
+        def clear_to_act(view: np.ndarray) -> bool:
+            return (not self._stop_requested.is_set() and self._input.is_target_foreground()
+                    and not self._vision.city_arrival(view)
+                    and self._economy_level_transition(view) is None
+                    and not self._vision.find_close_buttons(view))
+
+        def nearest(view: np.ndarray) -> Point | None:
+            targets = self._vision.unbuilt_station_targets(view)
+            margin = self._config.red_icon.fast_min_distance
+            points = (t.center for t in targets if t.center[1] >= _MIN_STATION_TARGET_Y
+                      and self._is_clickable(t.center)
+                      and math.dist(t.center, origin_point) >= margin)
+            return min(points, key=lambda p: (math.dist(p, origin_point), p[1], p[0]), default=None)
+
+        origin_point = origin
+        interval = self._config.strategy.target_observation_interval
+        world = frame.copy()  # The backend may reuse its capture buffer.
+        if not clear_to_act(world) or (first := nearest(world)) is None:
+            return
+        if not self._sleep(interval) or not self._device_available(force=True):
+            return
+        fresh = self._vision.capture()
+        if (not clear_to_act(fresh) or not self._same_station_view(world, fresh)
+                or self._localization_panel_bounds(fresh) is not None):
+            return
+        second = nearest(fresh)
+        if second is None or math.dist(first, second) > _POPUP_STILL_PX:
+            return
+        if self._stop_requested.is_set() or not self._input.click(*second) or not self._sleep(
+            self._config.scrcpy_recovery.action_settle_delay
+        ):
+            return
+        panel = self._vision.capture()
+        if not clear_to_act(panel) or not self._same_station_view(world, panel):
+            return
+        offer = self._cash_unlock(panel, second)
+        if offer is None:
+            return
+        bounds, point = offer
+        # Keep the opaque title, coin and price. The transparent corners can show moving workers.
+        card = np.s_[bounds.y_min + 5:bounds.y_max - 12, bounds.x_min + 12:bounds.x_max - 12]
+        first_card = panel[card].copy()
+        if not self._sleep(interval) or not self._device_available(force=True):
+            return
+        latest = self._vision.capture()
+        if (clear_to_act(latest) and self._same_station_view(world, latest)
+                and self._cash_unlock(latest, second) == offer
+                and np.array_equal(first_card, latest[card])
+                and not self._stop_requested.is_set() and self._input.click(*point)):
+            logger.info("Used one cash Unlock at %s while FIRST at %s was locked", second, origin)
 
     def _strategy_locate(self, frame: np.ndarray) -> State:
         ready_frame = self._dismiss_station_panel(frame)
@@ -1794,6 +1956,9 @@ class _HandlersMixin:
                 return transition
         context = self.context
         self._station_tap = None
+        if context.cash_detour == CashDetour.DUE:
+            self._try_cash_detour(ready_frame)
+            return State.FIND_RED_ICONS
         if (visible := self._select_visible_arrow(ready_frame, world_checked=True)) is not None:
             return visible
         if context.strategy_watching:
@@ -1868,8 +2033,8 @@ class _HandlersMixin:
     def _position_at_watch_edge(self, frame: np.ndarray) -> bool:
         """Verify the phase edge or take one step toward it within the watch return budget."""
         context = self.context
-        if context.strategy_edge_verified and self._same_station_view(self._strategy_edge_frame,
-                                                                     frame):
+        if (context.strategy_edge_verified
+                and self._same_station_view(self._strategy_edge_frame, frame)):
             return True
         if not context.strategy_seek or context.gameplay_phase == GameplayPhase.REVERSE_MIDDLE:
             return False
@@ -1887,6 +2052,46 @@ class _HandlersMixin:
             self._seek_station_edge(frame)
         return False
 
+    def _watch_camera_still(self, before: np.ndarray, after: np.ndarray) -> bool | None:
+        if before.dtype != after.dtype or before.shape[1:] != after.shape[1:]:
+            return None
+        height = min(before.shape[0], after.shape[0])
+        still = self._vision.viewport_still(before[:height], after[:height])
+        if still is not None or type(self._vision) is not GameVision:
+            return still
+        # On a large vertical pan the common world may cover under half the screen. Require
+        # two different overlaps to agree on the same displacement relative to the full view.
+        height = min(height, self._config.capture_regions.max_search_y)
+        for direction in (-1, 1):
+            estimate = None
+            for offset in (height // 2, height * 2 // 5):
+                if direction < 0:
+                    first, second = before[offset:height], after[:height - offset]
+                else:
+                    first, second = before[:height - offset], after[offset:height]
+                shift = self._vision.viewport_translation(first, second)
+                if shift is None or abs(shift[0]) > 2 or abs(shift[1]) > offset // 2:
+                    break
+                dx, dy = shift[0], direction * offset + shift[1]
+                if estimate is not None and math.dist(estimate, (dx, dy)) <= 2:
+                    # Identical footprint markers recur in different restaurants. Check the
+                    # aligned world itself, excluding the HUD and allowing mirror color noise.
+                    left, right = before.shape[1] // 6, before.shape[1] * 5 // 6
+                    top, bottom = height // 6 + max(0, -dy), height - max(0, dy)
+                    world = before[top:bottom, left:right]
+                    moved = after[top + dy:bottom + dy, left + dx:right + dx]
+                    fixed = after[top:bottom, left:right]
+                    matches = cv2.inRange(cv2.absdiff(world, moved), (0, 0, 0), (12, 12, 12))
+                    stationary = cv2.inRange(cv2.absdiff(world, fixed), (0, 0, 0), (12, 12, 12))
+                    if cv2.countNonZero(matches) - cv2.countNonZero(stationary) <= matches.size / 8:
+                        break
+                    quadrants = (tile for row in np.array_split(matches, 2)
+                                 for tile in np.array_split(row, 2, axis=1))
+                    if all(cv2.countNonZero(tile) * 2 > tile.size for tile in quadrants):
+                        return False
+                estimate = dx, dy
+        return None
+
     def _watch_station(self, frame: np.ndarray) -> State:
         context = self.context
         context.stats_from_find = True
@@ -1894,12 +2099,57 @@ class _HandlersMixin:
         if previous is not None and np.array_equal(previous, frame):
             return State.UPGRADE_STATS
         middle = context.gameplay_phase == GameplayPhase.REVERSE_MIDDLE
-        if middle:
+        if middle and previous is None:
             self._station_watch_frame = frame.copy()
-        if context.strategy_endpoint is None and not self._position_at_watch_edge(frame):
             return State.UPGRADE_STATS
-        if not middle:
-            context.strategy_seek = False
+        reference = previous if middle else None
+        if not middle and context.strategy_endpoint is None and not context.strategy_seek:
+            reference = self._strategy_edge_frame if context.strategy_edge_verified else previous
+        if reference is not None:
+            still = self._watch_camera_still(reference, frame)
+            if still is None:
+                return State.UPGRADE_STATS
+            if still is False:
+                if not middle and context.strategy_scrolls >= self._config.strategy.viewport_limit:
+                    return State.UPGRADE_STATS
+                before = frame.copy()
+                if not self._sleep(self._config.strategy.target_observation_interval):
+                    return State.UPGRADE_STATS
+                frame = self._vision.capture()
+                if (not self._same_station_view(before, frame)
+                        or self._localization_panel_bounds(frame) is not None
+                        or self._vision.find_close_buttons(frame)
+                        or self._vision.city_arrival(frame)
+                        or self._vision.restaurant_start(frame)):
+                    return State.UPGRADE_STATS
+                if (transition := self._economy_level_transition(
+                    frame, button_max_y=self._config.capture_regions.max_search_y,
+                )) is not None:
+                    return transition
+                if not self._vision.restaurant_world_visible(frame):
+                    return State.UPGRADE_STATS
+                context.invalidate_viewport()
+                context.strategy_edge_verified = False
+                context.strategy_stationary_count = 0
+                self._strategy_edge_frame = None
+                self._station_landing = None
+                self._station_watch_target = None
+                if not middle:
+                    # Return to the proper edge using only the remaining watch gestures.
+                    self._station_watch_frame = None
+                    context.strategy_seek = context.strategy_reacquiring = True
+                    return State.UPGRADE_STATS
+                context.strategy_seek = False
+        if context.strategy_endpoint is None:
+            needs_edge = context.strategy_seek if middle else (
+                reference is None or not context.strategy_edge_verified
+            )
+            if needs_edge and not self._position_at_watch_edge(frame):
+                if not context.strategy_seek and previous is None:
+                    self._station_watch_frame = frame.copy()
+                return State.UPGRADE_STATS
+        context.strategy_seek = False
+        frame = frame.copy()
         observation = self._observe_station_targets(frame, fresh_entry=False, prefer_visible=True)
         if isinstance(observation, State):
             return observation
@@ -1908,12 +2158,11 @@ class _HandlersMixin:
         fresh, target = observation
         if not self._same_station_view(frame, fresh):
             return State.UPGRADE_STATS
-        if not middle:
-            # Only a completed observation of unchanged pixels can suppress a later scan.
-            self._station_watch_frame = frame.copy() if np.array_equal(frame, fresh) else None
+        # During an animated scene a later observation can reveal a target missed in this pair.
+        self._station_watch_frame = frame if middle or np.array_equal(frame, fresh) else None
         target = self._watch_candidate(target)
         last, self._station_watch_target = self._station_watch_target, target
-        if (target is None or (middle and previous is None) or (last is not None
+        if (target is None or (last is not None
                 and target.template_name == last.template_name
                 and math.dist(target.center, last.center) < ROW_DEDUPE_DISTANCE)):
             return State.UPGRADE_STATS

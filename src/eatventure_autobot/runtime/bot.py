@@ -60,7 +60,7 @@ FLOW_REVISION = (
     "bounded-station-retry-v1; hold-opportunities-and-frame-reuse-v1; vertical-endpoints-v1; "
     "station-panel-recheck-v1; two-empty-target-views-v1; single-station-endpoints-v1; "
     "crash-only-launch-v1; active-localization-v2; vision-fast-paths-v1; "
-    "verified-station-controls-and-crates-v1"
+    "verified-station-controls-and-crates-v1; displaced-watch-v1; confirmed-city-orders-v1"
 )
 
 
@@ -95,6 +95,7 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         self._device_check_at = 0.0
         self._phone_game_foreground: bool | None = None
         self._strategy_target_frame: np.ndarray | None = None
+        self._measured_station_names: list[np.ndarray] = []
         self._vision = vision
         self._input = input_controller
         self._notifier = notifier
@@ -381,7 +382,7 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
                 self._report_self_stop("target lost foreground")
                 self.pause_reason = PauseReason.RECOVERY
                 self.stop()
-                self._arm_resume("target lost foreground")
+                self._arm_resume("target lost foreground", takeover=True)
                 return False
 
             popup_handled, observed = self._dismiss_popup()
@@ -504,7 +505,8 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
             if self._config.game_recovery.enabled:
                 self.pause_reason = PauseReason.RECOVERY
                 self.stop()
-                self._arm_resume(reason)
+                takeover = self._phone_game_foreground is False and not self._launcher.game_exited()
+                self._arm_resume(reason, takeover=takeover)
             else:
                 self.pause_reason = PauseReason.ERROR
                 self.stop()
