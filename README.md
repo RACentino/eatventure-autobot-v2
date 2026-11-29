@@ -35,8 +35,9 @@ for the selected phone, including one with a custom title or launched with `--se
 It verifies the live server's device serial and binds by process ID. If several user mirrors
 match, focus the one to use. If none matches, the bot launches its managed `EatventureAuto`
 window and waits for it to open. Set `GameRecoveryConfig.device_serial` when more
-than one phone is connected. The selected serial and ADB transport identify the session; reconnecting
-requires manual resume. Only the bot's own scrcpy process can be restarted, and its command never
+than one phone is connected. An active session remembers the selected serial across USB disconnects.
+It can rebind when ADB uniquely identifies the same authorized phone on its new transport.
+Only the bot's own scrcpy process can be restarted, and its command never
 uses `--kill-adb-on-close`. The bot leaves your external scrcpy process running on shutdown or
 recovery. Existing-window device verification currently uses Linux `/proc`; Windows retains the
 managed-launch path.
@@ -45,7 +46,9 @@ Start the bot with the commands below; it selects the device before adopting or 
 See [candidate validation](VALIDATION.md) for the calibration and throughput gates. The default strategy
 selects a FIRST station, then a LAST station, then works through the intermediate stations in
 reverse order. A verified MAX advances the phase. Normal runs save confirmed restaurant clears,
-city boundaries and time spent playing, recovering or paused.
+city boundaries and time spent playing, recovering or paused. If a write fails, the running
+process keeps the latest counts and retries the atomic save. Check the shutdown log for any
+progress that could not be saved.
 
 When a station is being located, a visible red upgrade arrow gets the next free tap ahead of
 scrolling, crates, or stats. FIRST picks the highest eligible arrow, breaking ties to the left.
@@ -183,17 +186,18 @@ Built bottom-up, each layer depending only on the one beneath it:
 `state/transitions.py` accept observations and update flow state without hardware.
 
 An unreadable station panel releases the mouse and returns the bot to station search in the
-same phase. It waits for a recognizable restaurant, safely dismisses a visible station panel,
-and makes a fresh drag before trying the station again. Searches repeat across empty edges.
+same phase. After an exhausted station search, the bot watches for a visible target. On a
+recognized restaurant it retries the bounded camera pass after 60, 120 and 240 seconds, then
+every 300 seconds. When the screen is unrecognized at the stall check, it waits for fresh
+visual evidence before sending input.
 
 With automatic recovery enabled, the bot watches the selected Android device while gameplay
 is paused. If Eatventure is in the background, it waits for you to return. When Android
 confirms the game process has exited and the selected mirror is ready, the bot launches it
 and resumes on the first recognizable game screen. If you bring a healthy mirror back to the
 foreground, the bot can resume immediately. Before raising or repairing the mirror itself, it
-waits for 60 seconds of desktop inactivity. Manual stop and device disconnection require
-manual resume.
-A frozen game with a running process requires operator intervention.
+waits for 60 seconds of desktop inactivity. A deliberate pause cancels pending recovery and
+requires a fresh `Z` start. A frozen game with a live process stays under observation.
 
 ## Development
 

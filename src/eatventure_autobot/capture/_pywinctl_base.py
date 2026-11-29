@@ -11,6 +11,7 @@ import numpy as np
 
 from eatventure_autobot.domain.errors import CaptureError, WindowNotAvailableError
 from eatventure_autobot.domain.types import WindowBounds
+from eatventure_autobot.resilience.repair import current_repair, time_left, window_change_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,9 @@ class PyWinCtlWindowCapture(ABC):
         self._window_pid: int | None = None
 
     def _wait(self, duration: float) -> bool:
+        attempt = current_repair.get()
+        if attempt is not None:
+            return not attempt.cancelled.wait(time_left(duration)) and attempt.remaining() > 0
         if self._stop_event is None:
             time.sleep(duration)
             return True
@@ -135,12 +139,19 @@ class PyWinCtlWindowCapture(ABC):
             bounds = self._client_bounds(window)
             if (bounds.width, bounds.height) == (self._target_width, self._target_height):
                 return window
+            if (self._window_pid is not None and self._stop_event is not None
+                    and current_repair.get() is None):
+                raise CaptureError("Mirror geometry changed; waiting for desktop idle")
             try:
                 if _flag(window, "isMinimized") or _flag(window, "isMaximized"):
+                    if not window_change_allowed():
+                        raise CaptureError("Mirror restore interrupted")
                     window.restore(wait=False)
                 outer = window.box
                 frame_width = max(0, int(outer.width) - bounds.width)
                 frame_height = max(0, int(outer.height) - bounds.height)
+                if not window_change_allowed():
+                    raise CaptureError("Mirror resize interrupted")
                 window.resizeTo(
                     self._target_width + frame_width,
                     self._target_height + frame_height,
@@ -181,6 +192,10 @@ class PyWinCtlWindowCapture(ABC):
             matches = (self._process_id(self._window) == self._window_pid
                        if self._window_pid is not None
                        else self._window_title(self._window) == self._title)
+            if self._window_pid is not None:
+                bounds = self._client_bounds(self._window)
+                if (bounds.width, bounds.height) != (self._target_width, self._target_height):
+                    return False
             return matches and self._is_active(self._window)
 
     def describe_environment(self) -> str:
@@ -239,7 +254,9 @@ class PyWinCtlWindowCapture(ABC):
         try:
             with self._lock:
                 window = self._find()
-                window.activate(wait=True)
+                if not window_change_allowed():
+                    return False
+                window.activate(wait=current_repair.get() is None)
                 return self._is_active(window)
         except Exception:
             return False

@@ -51,6 +51,8 @@ class FlowContext:
     strategy_edge_verified: bool = False
     strategy_pan_after_miss: bool = False
     station_progress_at: float = 0.0
+    station_retry_at: float | None = None
+    station_retry_delay: float = 60.0
     strategy_unknown_panels: int = 0
     strategy_anchor: Point | None = None
     # First recognized station in this endpoint phase, in the saved reference frame.
@@ -200,6 +202,13 @@ class FlowContext:
         self.strategy_watching = self.strategy_reacquiring = self.strategy_reanchored = False
         self.strategy_pan_after_miss = self.strategy_short_last_reframe = False
         self.strategy_unknown_panels = self.strategy_fresh_entry = 0
+        self.station_retry_at = None
+        self.station_retry_delay = 60.0
+
+    def station_progress(self, now: float) -> None:
+        self.station_progress_at = now
+        self.station_retry_at = None
+        self.station_retry_delay = 60.0
 
     def reset_search_cycle(self) -> None:
         """Verified transcription of _reset_search_cycle(): the search-flow reset only. It

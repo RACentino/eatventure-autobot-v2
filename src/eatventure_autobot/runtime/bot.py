@@ -22,6 +22,7 @@ from eatventure_autobot.domain.state import (
     StationPanel,
 )
 from eatventure_autobot.domain.types import BoundingBox, Point, Zone
+from eatventure_autobot.resilience.repair import repair_attempt, time_left, window_change_allowed
 from eatventure_autobot.resilience.watchdog import StallWatchdog
 from eatventure_autobot.runtime._handlers import _HandlersMixin
 from eatventure_autobot.runtime._recovery import _RecoveryMixin
@@ -60,7 +61,8 @@ FLOW_REVISION = (
     "bounded-station-retry-v1; hold-opportunities-and-frame-reuse-v1; vertical-endpoints-v1; "
     "station-panel-recheck-v1; two-empty-target-views-v1; single-station-endpoints-v1; "
     "crash-only-launch-v1; active-localization-v2; vision-fast-paths-v1; "
-    "verified-station-controls-and-crates-v1; displaced-watch-v1; confirmed-city-orders-v1"
+    "verified-station-controls-and-crates-v1; displaced-watch-v1; confirmed-city-orders-v1; "
+    "unattended-outcome-recovery-v1"
 )
 
 
@@ -91,6 +93,8 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         self._config = config
         self._progress = progress
         self.pause_reason: PauseReason | None = PauseReason.MANUAL
+        self.starting = False
+        self._release_pending = False
         self._manual_stop_requested = threading.Event()
         self._device_check_at = 0.0
         self._phone_game_foreground: bool | None = None
@@ -164,6 +168,10 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
             State.WAIT_FOR_UNLOCK: self._handle_wait_for_unlock,
             State.CONFIRM_RESTAURANT: self._handle_confirm_restaurant,
         }
+        install_guard = getattr(input_controller, "set_device_guard", None)
+        self._input_guarded = callable(install_guard)
+        if callable(install_guard):
+            install_guard(self._input_device_ready)
         missing = set(State) - self._handlers.keys()
         if missing:
             raise ValueError(f"Missing state handlers: {sorted(s.name for s in missing)}")
@@ -191,6 +199,8 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         window = self._config.window
         if not self._launcher.restart_mirror(window.title, window.width, window.height, cancelled):
             return False
+        if cancelled.is_set() or time_left() <= 0:
+            return False
         if self._launcher.mirror_pid is not None:
             self._vision.bind_mirror(self._launcher.mirror_pid)
         return True
@@ -199,7 +209,7 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         if self._launcher is None:
             return False
         process_id = self._launcher.bind_existing_mirror(self._vision.mirror_windows())
-        if process_id is None:
+        if process_id is None or self._manual_stop_requested.is_set():
             return False
         self._vision.bind_mirror(process_id)
         return True
@@ -208,9 +218,9 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         launcher = self._launcher
         if launcher is None:
             return True
-        missing_window = False
-        if report or not launcher.mirror_bound():
-            missing_window = not self._bind_existing_mirror() and launcher.mirror_pid is not None
+        if not report:
+            return launcher.mirror_bound()
+        missing_window = not self._bind_existing_mirror() and launcher.mirror_pid is not None
         if launcher.mirror_bound() and not missing_window:
             return True
         recovery = self._config.game_recovery
@@ -221,13 +231,15 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
             return False
         attempts = math.ceil(recovery.command_timeout / recovery.recovery_poll_seconds)
         for _ in range(attempts):
-            if self._stop_requested.is_set() or not launcher.connected():
+            if (self._stop_requested.is_set() or not launcher.connected()
+                    or not window_change_allowed() or self._stop_requested.is_set()):
                 return False
             try:
                 self._vision.ensure_target_ready(force=True)
                 return True
             except WindowNotAvailableError:
-                if not self._sleep(recovery.recovery_poll_seconds):
+                delay = time_left(recovery.recovery_poll_seconds)
+                if delay <= 0 or not self._sleep(delay):
                     return False
         logger.error("Timed out waiting for the selected-device scrcpy window")
         return False
@@ -243,16 +255,25 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         if missing:
             logger.error("Cannot start, missing required templates: %s", ", ".join(missing))
             return False
-        self._stop_requested.clear()
+        if self._manual_stop_requested.is_set():
+            return False
         try:
             if not self._prepare_mirror(report=report):
+                if report and self._config.resume.enabled:
+                    self._arm_resume("selected-device mirror unavailable")
                 self._stop_requested.set()
+                return False
+            if self._manual_stop_requested.is_set() or time_left() <= 0:
+                return False
+            if not report and not self._vision.environment_ready():
                 return False
             self._vision.ensure_target_ready(force=True)
         except CaptureError as exc:
             logger.error("Cannot start bot: %s", exc)
             if report:
                 self._report_self_stop(f"cannot start: {exc}")
+                if self._config.resume.enabled:
+                    self._arm_resume(str(exc))
             self._stop_requested.set()
             return False
         if self._launcher is not None and not self._launcher.mirror_bound():
@@ -263,31 +284,47 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
             logger.error("Cannot start: '%s' is not foreground", self._config.window.title)
             if report:
                 self._report_self_stop("cannot start: target window is not foreground")
+                if self._config.resume.enabled:
+                    self._arm_resume("target window is not foreground", takeover=True)
             self._stop_requested.set()
             return False
-        if (self._launcher is not None and self._config.game_recovery.enabled
-                and not self._package_probed):
+        if self._launcher is not None and not self._package_probed:
             self._package_probed = True  # package discovery is once per process
             self._launcher.detect_package()
         return True
 
     def start(self, *, report: bool = True) -> bool:
         """report=False is for the auto-resume retries, which must not alert on every failed try."""
-        with self._step_lock:
+        with self._step_lock, repair_attempt(
+            self._clock, self._config.game_recovery.command_timeout, self._manual_stop_requested,
+        ):
+            if self._manual_stop_requested.is_set():
+                return False
             if self.running:
                 return True
             if not report and (self._manual_stop_requested.is_set() or self.pause_reason in (
                 PauseReason.MANUAL, PauseReason.DISCONNECTED, PauseReason.ERROR
             )):
                 return False
-            if report:
-                self._manual_stop_requested.clear()
-            if not self._prepare_start(report=report):
-                return False
-            if self._manual_stop_requested.is_set() or self._stop_requested.is_set():
-                return False
-            self._device_check_at = 0.0  # Verify the selected app before the first input.
-            self._running.set()
+            self.starting = True
+            try:
+                self._stop_requested.clear()
+                if self._release_pending and not self._release_input():
+                    if report and self._config.resume.enabled:
+                        self._arm_resume("mouse release unconfirmed")
+                    return False
+                if not self._prepare_start(report=report):
+                    return False
+                if self._manual_stop_requested.is_set() or self._stop_requested.is_set():
+                    return False
+                if time_left() <= 0:
+                    if report and self._config.resume.enabled:
+                        self._arm_resume("device startup deadline expired")
+                    return False
+                self._device_check_at = 0.0  # Verify the selected app before the first input.
+                self._running.set()
+            finally:
+                self.starting = False
             if report:
                 self.context.reset_station_strategy()
             else:
@@ -324,7 +361,7 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
             self._running.clear()
             if was_running and not self._config.measurement.detailed:
                 self._level_active_before_stop = self._active_level_elapsed(time.monotonic())
-            self._input.release_left_button()
+            self._release_input()
             self.state = State.FIND_RED_ICONS
             self.context.reset_run()
             self.context.invalidate_viewport()
@@ -374,6 +411,8 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
             if self._stop_requested.is_set():
                 self.stop()
                 return False
+            if self._progress is not None:
+                self._progress.retry_pending()
             if not self._device_available():
                 return False
             self._vision.ensure_target_ready()
@@ -385,7 +424,16 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
                 self._arm_resume("target lost foreground", takeover=True)
                 return False
 
-            popup_handled, observed = self._dismiss_popup()
+            waiting, observed = self._observe_stall()
+            if self._stop_requested.is_set():
+                self.stop()
+                return False
+            if waiting:
+                return True
+            popup_handled, observed = self._dismiss_popup(observed)
+            if self._stop_requested.is_set():
+                self.stop()
+                return False
             if popup_handled:
                 self._station_tap = None
                 return True
@@ -416,7 +464,11 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
             self._step_lock.release()
 
     def _retry_station_localization(self, error: ObservationError) -> bool:
-        self._input.release_left_button()
+        if not self._release_input():
+            self.pause_reason = PauseReason.RECOVERY
+            self.stop()
+            self._arm_resume("mouse release unconfirmed")
+            return False
         self.context.strategy_unknown_panels = 0
         self.state = self._retry_station_pass(str(error))
         self.context.strategy_pan_after_miss = not self.context.strategy_watching
@@ -446,7 +498,7 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
             # Avoid dismissing a restaurant dialog that still owns the next UI action.
             self._close_level_lock_until = max(
                 self._close_level_lock_until,
-                time.monotonic() + self._config.close_button.new_level_lock_seconds,
+                self._clock() + self._config.close_button.new_level_lock_seconds,
             )
         if not isinstance(next_state, State):
             raise RuntimeError(f"{previous_state.name} handler returned {next_state!r}")
@@ -468,51 +520,99 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
     # --- shared helpers -------------------------------------------------------------------
 
     def _disconnect(self) -> None:
+        if self._manual_stop_requested.is_set():
+            return
+        if self.pause_reason == PauseReason.DISCONNECTED and not self.running:
+            return
+        armed = self.running or self.recovering
         self.pause_reason = PauseReason.DISCONNECTED
-        self._resume = None
+        self._phone_game_foreground = None
         self.stop()
-        logger.warning("Device disconnected; manual resume required")
+        if armed and self._launcher is not None and self._config.resume.enabled:
+            if self._resume is None:
+                self._arm_resume("selected device disconnected", disconnected=True)
+            logger.warning("Device disconnected; watching for the selected phone")
+        else:
+            self._resume = None
+            logger.warning("Device disconnected; manual start required")
+
+    def _input_device_ready(self) -> bool:
+        """A cached observation may drive a scan but never authorize desktop input."""
+        if self._stop_requested.is_set() or self._manual_stop_requested.is_set():
+            return False
+        launcher = self._launcher
+        if launcher is None:
+            return True
+        with repair_attempt(self._clock, self._config.game_recovery.command_timeout,
+                            self._manual_stop_requested):
+            ready = (launcher.connected() is True and launcher.game_foreground() is True
+                     and launcher.mirror_bound() and time_left() > 0)
+        if self._stop_requested.is_set() or self._manual_stop_requested.is_set():
+            return False
+        if not ready:
+            # Unwind the input lock and release any held gesture before step handles recovery.
+            raise CaptureError("Selected device, game or mirror changed before input")
+        return True
 
     def _device_available(self, *, force: bool = False) -> bool:
         if self._launcher is None:
             return True
-        require_foreground = (
-            self._launcher.package is not None or self._config.game_recovery.enabled
-        )
+        with repair_attempt(self._clock, self._config.game_recovery.command_timeout,
+                            self._manual_stop_requested):
+            return self._observe_device(self._launcher, force=force)
+
+    def _observe_device(self, launcher: GameLauncher, *, force: bool) -> bool:
         now = self._clock()
-        if not force and now < self._device_check_at:
-            return self.pause_reason != PauseReason.DISCONNECTED and (
-                not require_foreground or self._phone_game_foreground is True
-            )
+        if self._input_guarded and not force and now < self._device_check_at:
+            return (self.pause_reason != PauseReason.DISCONNECTED
+                    and self._phone_game_foreground is True)
         self._device_check_at = now + 1.0
-        connected = self._launcher.connected()
+        returning = self.pause_reason == PauseReason.DISCONNECTED and self._resume is not None
+        connected = launcher.reconnect_selected() if returning else launcher.connected()
+        if self._manual_stop_requested.is_set():
+            if self.running:
+                self.stop(manual=True)
+            return False
+        if time_left() <= 0:
+            connected = None
         if connected is False:
             self._disconnect()
             return False
         self._phone_game_foreground = (
-            self._launcher.game_foreground()
-            if connected and self._launcher.package is not None else None
+            launcher.game_foreground()
+            if connected and launcher.package is not None else None
         )
         if self.running and self._manual_stop_requested.is_set():
             self.stop(manual=True)
             return False
-        if connected and (not require_foreground or self._phone_game_foreground is True):
-            return True
-        if self.running:
-            reason = ("selected game left Android foreground"
-                      if self._phone_game_foreground is False
-                      else "Android device or foreground observation unavailable")
-            if self._config.game_recovery.enabled:
-                self.pause_reason = PauseReason.RECOVERY
-                self.stop()
-                takeover = self._phone_game_foreground is False and not self._launcher.game_exited()
-                self._arm_resume(reason, takeover=takeover)
-            else:
-                self.pause_reason = PauseReason.ERROR
-                self.stop()
+        if self._manual_stop_requested.is_set():
             return False
-        # Only crash recovery needs to inspect a background game for process exit.
-        return connected is True and self._config.game_recovery.enabled
+        if time_left() <= 0:
+            connected, self._phone_game_foreground = None, None
+        if returning and connected and self._resume is not None:
+            self.pause_reason = PauseReason.RECOVERY
+            self._resume.activity_at = self._clock()
+            self._resume.cursor = None
+            if self._progress is not None:
+                self._progress.checkpoint("recovery")
+        if connected and self._phone_game_foreground is True:
+            if not self.running or launcher.mirror_bound():
+                return True
+            reason = "selected-device mirror binding unavailable"
+        elif self._phone_game_foreground is False:
+            reason = "selected game left Android foreground"
+        else:
+            reason = "Android device or foreground observation unavailable"
+        if self.running:
+            self.pause_reason = PauseReason.RECOVERY
+            self.stop()
+            takeover = self._phone_game_foreground is False and (
+                not self._config.game_recovery.enabled or not launcher.game_exited()
+            )
+            self._arm_resume(reason, takeover=takeover)
+            return False
+        # The stopped scheduler may discover a package or observe a background game.
+        return connected is True
 
     def _sleep(self, duration: float) -> bool:
         if duration <= 0:

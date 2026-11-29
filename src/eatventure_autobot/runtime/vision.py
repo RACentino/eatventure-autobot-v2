@@ -836,12 +836,24 @@ class GameVision:
         return int(min(frame.shape[0], self._config.red_icon_zones.new_level_zone.y_min,
                        self._config.red_icon_zones.upgrade_zone.y_min))
 
-    def visible_station_arrows(self, frame: np.ndarray, min_y: int) -> list[MatchCandidate]:
+    def visible_station_arrows(
+        self, frame: np.ndarray, min_y: int, *, columns: tuple[int, int] | None = None,
+        y_ranges: dict[MatchCandidate, tuple[int, int]] | None = None,
+    ) -> list[MatchCandidate]:
         """Locate arrow faces first, then score only the small regions around them."""
         bottom = self._world_bottom(frame)
         dx, dy = self._config.red_icon.offset
         if min_y >= bottom:
             return []
+        left = 0
+        if columns is not None:
+            # Keep a whole arrow face and its click offset on either side of the search band.
+            margin = _POSITIONAL_ARROW_SIZE[1] + abs(dx)
+            left = max(0, columns[0] - margin)
+            right = min(frame.shape[1], columns[1] + margin + 1)
+            if left >= right:
+                return []
+            frame = frame[:, left:right]
         hsv = cv2.cvtColor(frame[:bottom], cv2.COLOR_BGR2HSV)
         centers = _badge_face_centers(hsv)
         # The shape reader also separates a badge joined to red lettering or furniture.
@@ -850,7 +862,7 @@ class GameVision:
         found: list[MatchCandidate] = []
         for x, y in centers:
             if y + dy < min_y - 6 or any(
-                math.dist((x + dx, y + dy), t.center) <= 8 for t in found
+                math.dist((left + x + dx, y + dy), t.center) <= 8 for t in found
             ):
                 continue
             # An arrow has a pale glyph on its red face, even on a dimmed frame.
@@ -858,9 +870,17 @@ class GameVision:
             if cv2.countNonZero(cv2.inRange(center, (0, 0, 160), (179, 100, 255))) < 4:
                 continue
             target = self.station_arrow_near(frame, (x + dx, y + dy))
-            if (target is not None and target.center[1] >= min_y
-                    and not any(math.dist(target.center, known.center) <= 8 for known in found)):
+            if target is None or target.center[1] < min_y:
+                continue
+            if columns is not None:
+                target = _shifted(target, left, 0)
+                if not columns[0] <= target.center[0] <= columns[1]:
+                    continue
+            if not any(math.dist(target.center, known.center) <= 8 for known in found):
                 found.append(target)
+                if y_ranges is not None:
+                    # Template-specific click centers can differ on a physically level row.
+                    y_ranges[target] = (y + dy, y + dy)
         return found
 
     def station_arrow_near(self, frame: np.ndarray, point: Point) -> MatchCandidate | None:

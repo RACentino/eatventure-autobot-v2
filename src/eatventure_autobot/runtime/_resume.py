@@ -8,10 +8,11 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from eatventure_autobot.domain.config import BotConfig
-from eatventure_autobot.domain.errors import CaptureError, WindowNotAvailableError
+from eatventure_autobot.domain.errors import CaptureError, InputError, WindowNotAvailableError
 from eatventure_autobot.domain.protocols import InputController, Notifier
 from eatventure_autobot.domain.state import CashDetour, PauseReason, State
 from eatventure_autobot.domain.types import Point
+from eatventure_autobot.resilience.repair import repair_attempt, time_left, window_change_allowed
 from eatventure_autobot.runtime.game_recovery import GameLauncher
 from eatventure_autobot.runtime.progress import ProgressLedger
 from eatventure_autobot.runtime.vision import GameVision
@@ -60,6 +61,7 @@ class _ResumeMixin:
     _progress: ProgressLedger | None
     _stop_requested: threading.Event
     _manual_stop_requested: threading.Event
+    _release_pending: bool
     context: FlowContext
     state: State
     pause_reason: PauseReason | None
@@ -84,17 +86,31 @@ class _ResumeMixin:
         if self._progress is not None:
             self._progress.checkpoint("manual")
 
-    def _arm_resume(self, reason: str, *, takeover: bool = False) -> None:
+    def _release_input(self) -> bool:
+        try:
+            released = self._input.release_left_button()
+        except (InputError, OSError):
+            released = False
+        if not released and not self._release_pending:
+            logger.warning("Mouse release unconfirmed; retrying before further input")
+        self._release_pending = not released
+        return released
+
+    def _arm_resume(
+        self, reason: str, *, takeover: bool = False, disconnected: bool = False,
+    ) -> None:
         """Arm only after losing the environment or the selected Android game."""
-        if self._manual_stop_requested.is_set() or self.pause_reason == PauseReason.DISCONNECTED:
+        if (self._manual_stop_requested.is_set()
+                or (self.pause_reason == PauseReason.DISCONNECTED and not disconnected)):
             return
-        self.pause_reason = PauseReason.RECOVERY
+        self.pause_reason = PauseReason.DISCONNECTED if disconnected else PauseReason.RECOVERY
         if takeover:
             self._personal_takeover()
         elif self._progress is not None:
-            self._progress.checkpoint("recovery")
+            self._progress.checkpoint(self.pause_reason.value)
         now = self._clock()
-        self._resume = _ResumeWatch(reason, now, now, now, now)
+        if not self._manual_stop_requested.is_set():
+            self._resume = _ResumeWatch(reason, now, now, now, now)
 
     @property
     def resume_poll_delay(self) -> float:
@@ -105,41 +121,58 @@ class _ResumeMixin:
 
     def poll_resume(self, last_key_at: float | Callable[[], float]) -> None:
         """Sample the desktop and phone while an automatic resume is armed."""
+        if self._progress is not None:
+            self._progress.retry_pending()
         watch = self._resume
         if self._config.measurement.detailed and self._progress is not None:
             self._progress.checkpoint()
-        if watch is None or self.running:
+        if self.running:
             return
         now = self._clock()
-        if now < watch.sample_at:
-            return
-        watch.sample_at = now + _RESUME_SAMPLE_SECONDS
-        try:
-            if not self._device_available(force=True):
+        if watch is not None:
+            if now < watch.sample_at:
                 return
-            cursor = self._input.get_cursor_position()
-            # The first sample is only a baseline; a later change means a person moved the mouse.
-            if watch.cursor is not None and cursor != watch.cursor:
-                watch.activity_at = now
-            watch.cursor = cursor
-            watch.key_activity = last_key_at if callable(last_key_at) else None
-            key_at = last_key_at() if callable(last_key_at) else last_key_at
-            watch.activity_at = max(watch.activity_at, key_at)
-            if (watch.activity_at > watch.since and
-                    now - watch.activity_at < self._config.resume.idle_seconds):
-                self._personal_takeover()
-            if now >= watch.check_at:
-                self._check_resume(watch, now, key_at)
-        except CaptureError:
-            watch.check_at = self._clock() + self._config.resume.check_seconds
+            watch.sample_at = now + _RESUME_SAMPLE_SECONDS
+        if self._release_pending and not self._release_input():
+            return
+        if watch is None or self._manual_stop_requested.is_set():
+            return
+        try:
+            with repair_attempt(self._clock, self._config.game_recovery.command_timeout,
+                                self._manual_stop_requested, lambda: self._desktop_idle(watch)):
+                if not self._device_available(force=True):
+                    return
+                cursor = self._input.get_cursor_position()
+                # The first sample is a baseline. Later movement restarts the idle interval.
+                if watch.cursor is not None and cursor != watch.cursor:
+                    watch.activity_at = now
+                watch.cursor = cursor
+                watch.key_activity = last_key_at if callable(last_key_at) else None
+                key_at = last_key_at() if callable(last_key_at) else last_key_at
+                watch.activity_at = max(watch.activity_at, key_at)
+                if (watch.activity_at > watch.since and
+                        now - watch.activity_at < self._config.resume.idle_seconds):
+                    self._personal_takeover()
+                if now >= watch.check_at and time_left() > 0:
+                    self._check_resume(watch, now, key_at)
+        except (OSError, InputError, CaptureError) as exc:
+            watch.cursor = None
+            watch.activity_at = self._clock()
+            watch.check_at = watch.activity_at + self._config.resume.check_seconds
+            if now >= watch.logged_at + _RESUME_HEARTBEAT_SECONDS or watch.logged is None:
+                logger.warning("Resume observation unavailable: %s; retry in %.1f s",
+                               exc, self._config.resume.check_seconds)
+                watch.logged_at = now
+                watch.logged = (False, False, None)
         except Exception:
             logger.exception("Resume check failed")
             self._stop_requested.set()
-            self._input.release_left_button()
+            self._release_input()
             self._resume = None
-            self.pause_reason = PauseReason.ERROR
-            if self._progress is not None:
-                self._progress.checkpoint("error")
+            if not self._manual_stop_requested.is_set():
+                self.pause_reason = PauseReason.ERROR
+                if self._progress is not None:
+                    self._progress.checkpoint("error")
 
     def _check_resume(self, watch: _ResumeWatch, now: float, last_key_at: float) -> None:
         config = self._config.resume
@@ -171,6 +204,8 @@ class _ResumeMixin:
                 if not self._desktop_idle(watch):
                     return
                 if not config.raise_window or not self._vision.raise_target():
+                    if not window_change_allowed():
+                        return
                     try:
                         self._vision.ensure_target_ready()
                     except WindowNotAvailableError:
@@ -179,7 +214,7 @@ class _ResumeMixin:
                 if not self._desktop_idle(watch):
                     return
                 self._vision.ensure_target_ready(force=True)
-        if launcher is not None and self._config.game_recovery.enabled:
+        if launcher is not None:
             if launcher.package is None:
                 if now < watch.repair_at:
                     return
@@ -192,7 +227,7 @@ class _ResumeMixin:
                 return
             if self._phone_game_foreground is False:
                 if now >= watch.launch_at:
-                    if launcher.game_exited():
+                    if self._config.game_recovery.enabled and launcher.game_exited():
                         if quiet and self._progress is not None:
                             self._progress.checkpoint("recovery")
                         self._launch_exited_game(watch, launcher)
@@ -202,8 +237,7 @@ class _ResumeMixin:
             if self._phone_game_foreground is not True:
                 return
         if self._clock() >= watch.start_at:
-            known_game = launcher is not None and launcher.package is not None
-            self._resume_gameplay(watch, observe_game=known_game)
+            self._resume_gameplay(watch, observe_game=launcher is not None)
 
     def _restart_idle_mirror(self, watch: _ResumeWatch) -> None:
         # Window discovery can block while the user returns to the desktop.
@@ -222,7 +256,8 @@ class _ResumeMixin:
                       or self._vision.station_panel_bounds(frame)
                       or self._vision.restaurant_world_visible(frame)):
                 return
-        if self._resume is not watch or not self._vision.environment_ready():
+        if (self._resume is not watch or not self._vision.environment_ready()
+                or self._manual_stop_requested.is_set() or time_left() <= 0):
             return
         if self.start(report=False):
             self.state = resume_state
@@ -239,7 +274,8 @@ class _ResumeMixin:
                 or self._resume is not watch or not launcher.game_exited()
                 or not self._input.is_target_foreground() or self._manual_stop_requested.is_set()):
             return
-        if self._clock() < watch.launch_at:
+        if (self._clock() < watch.launch_at or self._resume is not watch
+                or self._manual_stop_requested.is_set() or time_left() <= 0):
             return
         watch.launch_at = float("inf")  # Reserve this attempt while the ADB command is in flight.
         ok = launcher.launch(self._manual_stop_requested)
@@ -269,7 +305,8 @@ class _ResumeMixin:
         watch.cursor = cursor
         if watch.key_activity is not None:
             watch.activity_at = max(watch.activity_at, watch.key_activity())
-        return now - watch.activity_at >= self._config.resume.idle_seconds
+        return (not self._manual_stop_requested.is_set() and self._resume is watch
+                and self._clock() - watch.activity_at >= self._config.resume.idle_seconds)
 
     def _back_off_repair(self, watch: _ResumeWatch) -> None:
         watch.attempts = min(watch.attempts + 1, 20)

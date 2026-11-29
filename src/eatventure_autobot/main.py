@@ -4,6 +4,7 @@ Fast/Normal red-icon matching while stopped, X logs the cursor position, P exits
 """
 
 import logging
+import os
 import queue
 import signal
 import sys
@@ -112,7 +113,9 @@ def on_press(key: Any) -> None:
             return
         _pressed_keys.add(character)
     if character == "z":
-        if bot_instance is not None and (bot_instance.running or bot_instance.recovering):
+        if bot_instance is not None and (
+            bot_instance.running or bot_instance.recovering or bot_instance.starting
+        ):
             bot_instance.request_stop(manual=True)
         toggle_requested.set()
     elif character == "x":
@@ -120,9 +123,8 @@ def on_press(key: Any) -> None:
     elif character == "m":
         mode_toggle_requested.set()
     elif character == "p":
-        if bot_instance is not None:
-            bot_instance.request_stop()
-        should_exit.set()
+        _request_exit()
+        return
     _loop_wake.set()
 
 
@@ -160,15 +162,15 @@ def _select_event_count(config: BotConfig) -> int | None:
     event banner. Runs the blocking input() on a worker so P/Ctrl-C still exit promptly."""
     options = dict(sorted(config.forbidden_zones.event_zone_options.items()))
     if not options:
-        print("\nCannot prime: no event zone options are configured.")
+        logger.error("Cannot prime without configured event zones")
         return None
-    print("\nSelect the number of active Eatventure events:")
-    for count, zone in options.items():
-        print(f"  {count}: protect x={zone.x_min}-{zone.x_max}, y={zone.y_min}-{zone.y_max}")
 
     selection: queue.SimpleQueue[int | None] = queue.SimpleQueue()
 
     def read_selection() -> None:
+        print("\nSelect the number of active Eatventure events:")
+        for count, zone in options.items():
+            print(f"  {count}: protect x={zone.x_min}-{zone.x_max}, y={zone.y_min}-{zone.y_max}")
         while not should_exit.is_set():
             try:
                 raw = input("Selection: ").strip()
@@ -199,7 +201,7 @@ def _select_event_count(config: BotConfig) -> int | None:
 
 def _toggle_bot(config: BotConfig) -> None:
     global primed_event_count
-    if bot_instance is None:
+    if bot_instance is None or should_exit.is_set():
         return
     if bot_instance.running or bot_instance.manual_stop_pending:
         bot_instance.stop(manual=True)
@@ -223,9 +225,9 @@ def _toggle_bot(config: BotConfig) -> None:
         zone: Zone = config.forbidden_zones.event_zone_options[count]
         bot_instance.set_event_forbidden_zone(zone)
         primed_event_count = count
-        print(
-            f"Bot primed for {count} event(s). Focus '{config.window.title}' "
-            "and press Z again to start."
+        logger.info(
+            "Bot primed for %s event(s). Focus '%s' and press Z again to start.",
+            count, config.window.title,
         )
         return
 
@@ -246,6 +248,7 @@ def setup_logging(config: BotConfig) -> None:
     level = logging.DEBUG if config.window.debug else logging.INFO
     formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
     outputs: list[logging.Handler] = [logging.StreamHandler(sys.stdout)]
+    file_error: OSError | None = None
     try:
         logs_dir = Path(config.paths.logs_dir)
         logs_dir.mkdir(parents=True, exist_ok=True)
@@ -255,7 +258,8 @@ def setup_logging(config: BotConfig) -> None:
             )
         )
     except OSError as exc:
-        print(f"Log file unavailable; using console only: {exc}", file=sys.stderr)
+        file_error = exc
+        outputs = [logging.StreamHandler(sys.stderr)]
     for handler in outputs:
         handler.setLevel(level)
         handler.setFormatter(formatter)
@@ -268,17 +272,31 @@ def setup_logging(config: BotConfig) -> None:
     _log_handlers = outputs
     _log_listener = QueueListener(records, *outputs, respect_handler_level=True)
     _log_listener.start()
+    if file_error is not None:
+        logger.warning("Log file unavailable. Using console only (%s)", file_error)
 
 
-def shutdown_logging() -> None:
+def shutdown_logging() -> bool:
     global _log_listener, _log_handlers
     logging.getLogger().handlers.clear()
-    if _log_listener is not None:
-        _log_listener.stop()
-    for handler in _log_handlers:
-        handler.close()
-    _log_listener = None
-    _log_handlers = []
+    listener, handlers = _log_listener, _log_handlers
+    _log_listener, _log_handlers = None, []
+    if listener is None and not handlers:
+        return True
+
+    def drain() -> None:
+        if listener is not None:
+            listener.stop()
+        for handler in handlers:
+            handler.close()
+        for stream in (sys.stdout, sys.stderr):
+            if stream is not None:
+                stream.flush()
+
+    worker = threading.Thread(target=drain, name="log_shutdown", daemon=True)
+    worker.start()
+    worker.join(timeout=1)
+    return not worker.is_alive()
 
 
 # --- run loop ------------------------------------------------------------------------------
@@ -317,9 +335,9 @@ def _run(config: BotConfig) -> None:
             _loop_wake.wait(delay)
 
 
-def _request_exit(_signum: int, _frame: Any) -> None:
+def _request_exit(_signum: int = 0, _frame: Any = None) -> None:
     if bot_instance is not None:
-        bot_instance.request_stop()
+        bot_instance.request_stop(manual=True)
     should_exit.set()
     _loop_wake.set()
 
@@ -349,32 +367,55 @@ def _run_application(config: BotConfig) -> None:
         bot_instance = build_bot(config)
         cleanup.callback(_close_bot)
         listener = keyboard.Listener(on_press=on_press, on_release=on_release)
+        listener_failed = threading.Event()
+
+        def watch_keyboard() -> None:
+            try:
+                # pynput can exit before publishing its callback result. Wait for the thread
+                # first, then read any exception already queued by the backend.
+                threading.Thread.join(listener)
+                listener.join(timeout=0)
+            except Exception:
+                logger.exception("Keyboard listener failed")
+            else:
+                if should_exit.is_set():
+                    return
+            listener_failed.set()
+            _request_exit()
+
+        monitor = threading.Thread(target=watch_keyboard, name="hotkey_monitor", daemon=True)
         try:
             listener.start()
-            cleanup.callback(listener.join, timeout=1)
+            monitor.start()
             logger.info("Z: prime/start/stop | M: Fast/Normal (stopped) | X: cursor | P: exit")
             _run(config)
         finally:
+            should_exit.set()
             listener.stop()
+            if monitor.ident is not None:
+                monitor.join(timeout=1)
+        if listener_failed.is_set():
+            raise RuntimeError("Keyboard listener stopped unexpectedly")
 
 
 def main() -> int:
     config = build_default_config(Path(__file__).resolve().parent.parent.parent)
-    print(
-        f"Eatventure Autobot — target: {config.window.title} "
-        f"({config.window.width}x{config.window.height})"
-    )
+    status = 1
     try:
         setup_logging(config)
+        logger.info("Eatventure Autobot target %s (%sx%s)", config.window.title,
+                    config.window.width, config.window.height)
         _run_application(config)
-        return 0
+        status = 0
     except KeyboardInterrupt:
-        return 0
+        status = 0
     except Exception:
         logger.exception("Fatal error")
-        return 1
     finally:
-        shutdown_logging()
+        if not shutdown_logging():
+            # Interpreter finalizers would take the same blocked stream/handler lock again.
+            os._exit(status)
+    return status
 
 
 if __name__ == "__main__":

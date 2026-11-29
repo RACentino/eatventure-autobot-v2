@@ -8,6 +8,7 @@ import numpy as np
 
 from eatventure_autobot.capture._pywinctl_base import PyWinCtlWindowCapture
 from eatventure_autobot.domain.errors import CaptureError
+from eatventure_autobot.resilience.repair import time_left, window_change_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +29,7 @@ def _session_facts(title: str) -> str:
             ["loginctl", "show-session", "auto", "-p", "LockedHint", "-p", "IdleHint"],
             capture_output=True,
             text=True,
-            timeout=2,
+            timeout=time_left(2),
             check=False,
         ).stdout
         facts += [
@@ -40,7 +41,7 @@ def _session_facts(title: str) -> str:
         mirror = subprocess.run(
             ["pgrep", "-f", "--", f"scrcpy.*{re.escape(title)}"],
             capture_output=True,
-            timeout=2,
+            timeout=time_left(2),
             check=False,
         )
         facts.append(f"scrcpy={'up' if mirror.returncode == 0 else 'down'}")
@@ -85,12 +86,14 @@ class LinuxWindowCapture(PyWinCtlWindowCapture):
             try:
                 status = subprocess.run(
                     ["xfce4-screensaver-command", "--query"], capture_output=True, text=True,
-                    timeout=2, check=False, env={**os.environ, "LC_ALL": "C"},
+                    timeout=time_left(2), check=False, env={**os.environ, "LC_ALL": "C"},
                 )
                 if status.returncode == 0 and "The screensaver is active" in status.stdout:
+                    if not window_change_allowed():
+                        return False
                     wake = subprocess.run(
                         ["xfce4-screensaver-command", "--deactivate"], capture_output=True,
-                        timeout=2, check=False,
+                        timeout=time_left(2), check=False,
                     )
                     if wake.returncode != 0:
                         return False

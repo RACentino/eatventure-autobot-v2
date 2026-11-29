@@ -2,8 +2,8 @@
 
 import logging
 import math
-import time
 from collections.abc import Callable
+from threading import Event
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -18,29 +18,84 @@ from eatventure_autobot.state.context import FlowContext
 
 logger = logging.getLogger("eatventure_autobot.runtime.bot")
 
+
 class _RecoveryMixin:
     # What this mixin reaches on self. EatventureBot.__init__ (bot.py) creates the attributes;
     # the methods live in bot.py or another mixin.
     _clock: Callable[[], float]
     _asset_frame_at: float | None
+    _station_tap: tuple[int, Point] | None
     _close_check_seconds: float
     _close_last_pos: Point | None
     _close_motion: tuple[Point, float, float] | None = None
     _close_level_lock_until: float
     _close_streak: int
+    _close_attempts: int = 0
     _close_suppressed_until: float
     _config: BotConfig
     _input: InputController
+    _stop_requested: Event
     _last_handled_state: State | None
     _vision: GameVision
     _watchdog: StallWatchdog
+    _unknown_screen_logged_at: float | None = None
     context: FlowContext
     state: State
 
     if TYPE_CHECKING:
         def _sleep(self, duration: float) -> bool: ...
 
-    def _dismiss_popup(self) -> tuple[bool, np.ndarray | None]:
+    def _observe_stall(self) -> tuple[bool, np.ndarray | None]:
+        """Choose the owner from a fresh frame when verified outcomes stop arriving."""
+        now = self._clock()
+        interval = self._config.flow_timing.state_stall_timeout_seconds
+        if (self.state == State.CONFIRM_RESTAURANT
+                or now - self.context.station_progress_at < interval):
+            return False, None
+        frame = self._vision.capture()
+        search_y = self._config.capture_regions.max_search_y
+        if self._vision.city_arrival(frame):
+            owner = State.FIND_RED_ICONS
+        elif self._vision.restaurant_start(frame):
+            owner = (self.state if self.state == State.WAIT_FOR_UNLOCK else State.TRANSITION_LEVEL)
+        elif self.state == State.WAIT_FOR_UNLOCK and self._vision.find_unlock_button(frame).found:
+            owner = self.state
+        elif self._vision.station_panel_bounds(frame) is not None:
+            owner = (State.FIND_RED_ICONS if self.state in X_LOCKED_STATES else self.state)
+        elif self._vision.find_new_level_button(frame[:search_y]).found:
+            owner = State.TRANSITION_LEVEL
+        elif self._vision.new_level_icon_seen(frame):
+            owner = State.CHECK_NEW_LEVEL
+        elif self._vision.restaurant_world_visible(frame):
+            owner = (State.FIND_RED_ICONS if self._unknown_screen_logged_at is not None
+                     or self.state in X_LOCKED_STATES else self.state)
+        elif (self._config.close_button.enabled and self.state not in X_LOCKED_STATES
+              and (buttons := self._vision.find_close_buttons(frame))):
+            # A fullscreen popup can hide the restaurant. Only its recognized close is actionable.
+            handled, _ = self._dismiss_popup(frame, buttons)
+            self._station_tap = None
+            if not handled:
+                self._sleep(1.)
+            return True, None
+        else:
+            if (self._unknown_screen_logged_at is None
+                    or now - self._unknown_screen_logged_at >= 300):
+                logger.warning("Unattended gameplay: unknown screen state=%s "
+                               "outcome_age_s=%.1f next_retry_s=1",
+                               self.state.name, now - self.context.station_progress_at)
+                self._unknown_screen_logged_at = now
+            self._sleep(1.)
+            return True, None
+        if owner != self.state:
+            self.state = owner
+            self.context.state_attempt = 1
+            self.context.new_level_red_icon_verified = False
+        self._unknown_screen_logged_at = None
+        return False, frame
+
+    def _dismiss_popup(
+        self, frame: np.ndarray | None = None, found: list[MatchCandidate] | None = None,
+    ) -> tuple[bool, np.ndarray | None]:
         """Red-X priority: runs before the state handler, so it outranks every handler and asset.
         A tap consumes the step. A clean frame can serve the next read during this step.
 
@@ -53,22 +108,24 @@ class _RecoveryMixin:
         Deliberately NOT a lock on seeing the `unlock` button: that template also matches the blue
         "Collect x2" button of the Offline Earnings popup (0.935 vs a 0.905 threshold), which would
         have locked out the very popup this rule exists for.
-        Stand-down guard: the same spot tapped max_consecutive_clicks times in a row means the tap
-        is not closing anything, so the rule pauses for suppress_seconds instead of starving the
-        flow."""
+        A stationary X gets one retry budget. Overlapping popups can use two budgets in total
+        before the rule gives the game handler a turn."""
         config = self._config.close_button
         if not config.enabled or self.state in X_LOCKED_STATES:
-            return False, None
-        now = time.monotonic()
+            return False, frame
+        now = self._clock()
         if now < self._close_level_lock_until or now < self._close_suppressed_until:
-            return False, None
-        frame = self._vision.capture()
+            return False, frame
+        if frame is None:
+            frame = self._vision.capture()
         self._asset_frame_at = self._clock() if self.state == State.HOLD_UPGRADE_STATION else None
-        found = self._vision.find_close_buttons(frame)
+        if found is None:
+            found = self._vision.find_close_buttons(frame)
         if self._config.measurement.detailed:
-            self._close_check_seconds += time.monotonic() - now
+            self._close_check_seconds += self._clock() - now
         if not found:
             self._close_last_pos, self._close_streak = None, 0
+            self._close_attempts = 0
             self._close_motion = None
             return False, frame
         target = found[0]
@@ -92,24 +149,30 @@ class _RecoveryMixin:
                 if not moving_timeout:
                     return True, None
         self._close_motion = None
-        if same_spot and (moving_timeout or self._close_streak >= config.max_consecutive_clicks):
+        if (same_spot and (moving_timeout or self._close_streak >= config.max_consecutive_clicks)
+                or self._close_attempts >= 2 * config.max_consecutive_clicks):
             self.context.close_suppressed += 1
             self._close_suppressed_until = now + config.suppress_seconds
             logger.warning(
-                "Red X at (%d, %d) still there after %d taps; ignoring X's for %.0f s",
+                "Red X at (%d, %d) still there after %d taps in this popup sequence, "
+                "next_retry_s=%.1f",
                 x,
                 y,
-                self._close_streak,
+                self._close_attempts,
                 config.suppress_seconds,
             )
             self._close_last_pos, self._close_streak = None, 0
+            self._close_attempts = 0
             return False, None
+        self._close_attempts += 1
         self._close_streak = self._close_streak + 1 if same_spot else 1
         self._close_last_pos = (x, y)
         self._tap_close_button(target)
         return True, None
 
     def _tap_close_button(self, target: MatchCandidate) -> bool:
+        if self._stop_requested.is_set():
+            return False
         x, y = target.center
         context = self.context
         # check_forbidden=False: the X is the intended target, wherever the popup puts it (same
@@ -133,6 +196,9 @@ class _RecoveryMixin:
         return clicked
 
     def _apply_watchdog(self, current_state: State) -> None:
+        if self._config.strategy.enabled:
+            # The outcome check in step() preserves the endpoint and an unfinished camera sweep.
+            return
         if current_state == State.CONFIRM_RESTAURANT:
             self._watchdog.reset()  # these observations have their own longer deadlines
             return

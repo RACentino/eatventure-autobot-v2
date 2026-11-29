@@ -54,6 +54,10 @@ class PynputInputController:
         self._stop_event = stop_event
         self._lock = threading.RLock()
         self._left_pressed = False
+        self.device_guard: Callable[[], bool] | None = None
+
+    def set_device_guard(self, guard: Callable[[], bool]) -> None:
+        self.device_guard = guard
 
     def _wait(self, duration: float) -> bool:
         if self._stop_event is None:
@@ -104,20 +108,27 @@ class PynputInputController:
             return None
         return bounds.left + rel_x, bounds.top + rel_y
 
-    def _input_allowed(self) -> bool:
+    def _input_allowed(self, *, device_checked: bool = False) -> bool:
         if self._stop_event is not None and self._stop_event.is_set():
             return False
+        if not device_checked and self.device_guard is not None and not self.device_guard():
+            return False
         if self.is_target_foreground():
-            return True
+            return self._stop_event is None or not self._stop_event.is_set()
         logger.warning("Rejected input because the target window is not foreground")
         return False
 
     def get_cursor_position(self) -> Point:
         with self._lock:
-            x, y = self._device.position
+            try:
+                x, y = self._device.position
+            except OSError as exc:
+                raise CaptureError(f"Cannot observe desktop cursor: {exc}") from exc
             return int(x), int(y)
 
-    def _set_cursor_pos(self, x: int, y: int, check_forbidden: bool = True) -> bool:
+    def _set_cursor_pos(
+        self, x: int, y: int, check_forbidden: bool = True, *, device_checked: bool = False,
+    ) -> bool:
         resolved = self._resolve_screen_position(
             x, y, relative=False, check_forbidden=check_forbidden
         )
@@ -125,7 +136,7 @@ class PynputInputController:
             return False
         retry_count = max(1, self._timing.retry_count)
         for attempt in range(retry_count):
-            if not self._input_allowed():
+            if not self._input_allowed(device_checked=device_checked and attempt == 0):
                 return False
             try:
                 self._device.position = (x, y)
@@ -170,6 +181,8 @@ class PynputInputController:
             return False
         if not self._cursor_on_target(x, y):
             logger.warning("Cursor moved before mouse press at (%s, %s)", x, y)
+            return False
+        if self._stop_event is not None and self._stop_event.is_set():
             return False
         self._left_pressed = True  # A backend error can occur after sending the press.
         try:
@@ -319,7 +332,7 @@ class PynputInputController:
                     if not self._cursor_on_target(*position):
                         logger.warning("Cursor moved during hold at %s; releasing", position)
                         return False
-                    if not self.is_target_foreground():
+                    if not self._input_allowed():
                         return False
                     if interrupt_check():
                         break
@@ -351,15 +364,29 @@ class PynputInputController:
             try:
                 total_duration = _clamped_duration(duration, self._timing.click_delay)
                 started = time.monotonic()
+                device_checked = False
                 for step in range(1, steps + 1):
                     ratio = step / steps
                     point = (
                         round(start[0] + (end[0] - start[0]) * ratio),
                         round(start[1] + (end[1] - start[1]) * ratio),
                     )
-                    if not self._set_cursor_pos(*point):
-                        return False
+                    if self.device_guard is not None and not device_checked:
+                        if not self.device_guard():
+                            return False
+                        device_checked = True
                     deadline = started + total_duration * ratio
+                    # Slow device probes can span several samples. Check their route for
+                    # forbidden zones, then emit the current position on the original timeline.
+                    if step < steps and total_duration > 0 and time.monotonic() > deadline:
+                        if self._resolve_screen_position(
+                            *point, relative=False, check_forbidden=True,
+                        ) is None:
+                            return False
+                        continue
+                    if not self._set_cursor_pos(*point, device_checked=device_checked):
+                        return False
+                    device_checked = False
                     if not self._wait(max(0.0, deadline - time.monotonic())):
                         return False
                 released = self._left_up_at(*end, None)

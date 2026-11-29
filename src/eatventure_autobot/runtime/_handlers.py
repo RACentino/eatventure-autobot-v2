@@ -94,11 +94,17 @@ class _StationSearchSpent(_ViewportError):
     """A search pass ended without a verified station."""
 
 
+class _StationArrow(NamedTuple):
+    target: MatchCandidate
+    check_name: bool = False
+
+
 class _StationLanding(NamedTuple):
     viewport: int
     frame: np.ndarray
     targets: list[MatchCandidate]
-    arrow: MatchCandidate | None = None
+    arrow: _StationArrow | None = None
+    shift: Point | None = None
 
 
 class _SettlingControl(NamedTuple):
@@ -130,6 +136,9 @@ class _HandlersMixin:
     _strategy_endpoint_frame: np.ndarray | None = None
     _station_landing: _StationLanding | None = None
     _queued_station_arrow: MatchCandidate | None = None
+    _checking_last_name = False
+    _last_probe: tuple[np.ndarray, tuple[Point, ...]] | None = None
+    _locked_last_tap: tuple[int, Point] | None = None
     _station_tap: tuple[int, Point] | None = None
     _station_name: np.ndarray | None = None
     _measured_station_names: list[np.ndarray]
@@ -409,9 +418,15 @@ class _HandlersMixin:
             return self._discard_arrow()
         if clicked and self._config.strategy.enabled:
             self._station_tap = self.context.viewport, target.center
+            if self.context.gameplay_phase == GameplayPhase.LAST:
+                logger.info("Pressed LAST station at %s", target.center)
+                if self._checking_last_name and self._strategy_target_frame is not None:
+                    previous = self._last_probe[1] if self._last_probe is not None else ()
+                    self._last_probe = self._strategy_target_frame, (*previous, target.center)
         return flow.decide_click_red_icon(self.context, clicked)
 
     def _discard_arrow(self) -> State:
+        self._checking_last_name = False
         self.context.red_icons.clear()
         self.context.strategy_anchor = self.context.target_viewport = None
         self._strategy_target_frame = None
@@ -528,8 +543,15 @@ class _HandlersMixin:
                 if transition is not None:
                     return transition
                 read = self._vision.read_station_panel(frame, prefer_unlock=True)
+            checking_name = self._checking_last_name
+            last_tap = (self._station_tap if self.context.gameplay_phase == GameplayPhase.LAST
+                        else None)
             panel = self._observe_strategy_panel(frame, read)
+            if last_tap is not None:
+                logger.info("LAST station panel at %s read %s", last_tap[1], panel.value)
             if panel == StationPanel.UNKNOWN:
+                if checking_name:
+                    return State.FIND_RED_ICONS
                 if read.bounds is None:
                     # The tap never established a panel. Re-select without losing known MAX rows.
                     self.context.strategy_anchor = self.context.target_viewport = None
@@ -657,7 +679,7 @@ class _HandlersMixin:
                     reacquire = (observed == StationPanel.UNKNOWN
                                  and self.context.strategy_anchor is not None)
                     if observed == StationPanel.LOCKED and self._station_tap is not None:
-                        self.context.station_progress_at = self._clock()
+                        self.context.station_progress(self._clock())
                 panel_observation = (frame, read)
         post_ok = (
             held
@@ -689,8 +711,11 @@ class _HandlersMixin:
                         and abs(anchor[1] - bounds.y_max) <= self._config.red_icon.fast_min_distance
                         and self._same_station_view(self._strategy_target_frame, frame))
             name = _station_name_ink(frame, bounds) if attached and bounds is not None else None
-            if (not attached or (self._station_name is not None
-                                 and not _same_name(self._station_name, name))
+            invalid_probe = self._checking_last_name and (
+                self._station_name is None or read.unlock is not None
+            )
+            if (not attached or invalid_probe
+                    or (self._station_name is not None and not _same_name(self._station_name, name))
                     or (panel == StationPanel.MAX and name is None)):
                 panel = StationPanel.UNKNOWN
             elif panel != StationPanel.UNKNOWN:
@@ -710,11 +735,22 @@ class _HandlersMixin:
 
         if panel == StationPanel.UNKNOWN:
             self._station_tap = None
+            if self._checking_last_name:
+                self._discard_arrow()
+                context.upgrade_station_pos = None
+                return panel
             context.strategy_unknown_panels += 1
             if context.strategy_unknown_panels >= self._config.upgrade_station.search_attempts:
                 raise ObservationError("Station panel remained UNKNOWN; retry localization")
             return panel
 
+        if self._checking_last_name:
+            context.strategy_scrolls = context.strategy_stationary_count = 0
+            context.strategy_seek = context.strategy_watching = context.strategy_reacquiring = False
+            self._checking_last_name = False
+        self._last_probe = None
+        self._locked_last_tap = (self._station_tap if panel == StationPanel.LOCKED
+                                 and context.gameplay_phase == GameplayPhase.LAST else None)
         context.strategy_unknown_panels = 0
         if (tapped and self._station_name is not None
                 and context.gameplay_phase == GameplayPhase.FIRST
@@ -730,9 +766,10 @@ class _HandlersMixin:
             elif panel == StationPanel.AFFORDABLE:
                 context.cash_detour = CashDetour.READY
         if panel == StationPanel.MAX:
-            context.station_progress_at = self._clock()
             new_station = anchor is not None and anchor not in context.maxed_positions
             flow.observe_station(context, panel)
+            if new_station and anchor in context.maxed_positions:
+                context.station_progress(self._clock())
             name = self._station_name
             if (new_station and anchor in context.maxed_positions and self._progress is not None
                     and name is not None
@@ -1477,7 +1514,7 @@ class _HandlersMixin:
             self._progress.restaurant_entered()
         if flow.confirm_restaurant(self.context, start_visible):
             self._measured_station_names.clear()
-            self.context.station_progress_at = self._clock()
+            self.context.station_progress(self._clock())
             self.context.strategy_fresh_entry = (
                 _VIEWPORT_FRESH_ENTRY_PROBES if self._config.strategy.enabled else 0
             )
@@ -1526,6 +1563,13 @@ class _HandlersMixin:
                 or not self._vision.restaurant_world_visible(before)):
             self._sleep(self._config.strategy.target_observation_interval)
             return None
+        endpoint = (context.strategy_endpoint if context.gameplay_phase == GameplayPhase.LAST
+                    else None)
+        same_reference = endpoint is not None and self._same_station_view(
+            self._strategy_endpoint_frame, before,
+        )
+        if endpoint is not None:
+            before = before.copy()
         context.strategy_scrolls += 1
         context.strategy_stationary_count = 0
         scroll = self._config.scroll
@@ -1545,10 +1589,15 @@ class _HandlersMixin:
             return None
         interval = self._config.strategy.target_observation_interval
         # Use the mandatory pause to separate the first pair of camera observations.
-        settled = self._vision.capture() if scroll.interval_pause >= interval else None
+        def sample() -> np.ndarray:
+            frame = self._vision.capture()
+            # Native capture adapters may refill their previous array on the next read.
+            return frame.copy() if type(self._vision) is GameVision else frame
+
+        settled = sample() if scroll.interval_pause >= interval else None
         if not self._sleep(scroll.interval_pause):
             return None
-        previous = self._vision.capture()
+        previous = sample()
         observed_at = self._clock()
         still_samples = int(settled is not None and
                             self._vision.viewport_still(settled, previous) is True)
@@ -1560,7 +1609,7 @@ class _HandlersMixin:
         for _ in range(samples):
             if not self._sleep(max(0.0, observed_at + interval - self._clock())):
                 return None
-            current = self._vision.capture()
+            current = sample()
             observed_at = self._clock()
             still_samples = (still_samples + 1
                              if self._vision.viewport_still(previous, current) is True else 0)
@@ -1568,11 +1617,26 @@ class _HandlersMixin:
                 self.context.stats_from_find = True
                 self.context.scan_boxes_after_scroll = True
                 context.strategy_pan_after_miss = False
+                current = current.copy()
+                shift = None
+                if endpoint is not None:
+                    shift = self._station_shift(before, current, pan_first=-direction)
+                    if shift is None or direction * shift[1] <= 0:
+                        # An unverified intervening view cannot serve as the next origin.
+                        projected = ((endpoint[0] + shift[0], endpoint[1] + shift[1])
+                                     if same_reference and shift is not None
+                                     else self._project_saved_endpoint(current))
+                        if projected is not None:
+                            context.strategy_endpoint = projected
+                            self._strategy_endpoint_frame = current
                 arrow = self._visible_arrow_target(current)
                 self._station_landing = _StationLanding(
-                    context.viewport, current.copy(),
-                    [arrow] if arrow is not None else self._strategy_targets(current), arrow,
+                    context.viewport, current,
+                    [arrow.target] if arrow is not None else self._strategy_targets(current),
+                    arrow, shift,
                 )
+                if shift is not None and abs(shift[1]) >= ROW_DEDUPE_DISTANCE:
+                    return True
                 return self._vision.viewport_still(before, current) is not True
             previous = current
         raise _ViewportError("Station viewport did not settle; recalibrate scroll pauses")
@@ -1595,6 +1659,8 @@ class _HandlersMixin:
             return State.UPGRADE_STATS
         context.strategy_failed_passes += 1
         context.strategy_watching = context.strategy_failed_passes >= 2
+        if context.strategy_watching and self._config.resume.enabled:
+            context.station_retry_at = self._clock() + context.station_retry_delay
         if context.strategy_watching and context.gameplay_phase == GameplayPhase.REVERSE_MIDDLE:
             if frame is None:
                 frame = self._strategy_target_frame
@@ -1606,9 +1672,12 @@ class _HandlersMixin:
             self._station_watch_target = self._watch_candidate(target)
         else:
             self._station_watch_frame = self._station_watch_target = None
-        logger.info("Station search %s phase=%s gestures=%d station_progress_age_s=%.1f reason=%s",
+        logger.info("Station search %s phase=%s gestures=%d station_progress_age_s=%.1f "
+                    "reason=%s next_retry_s=%s after edge positioning",
                     "watch" if context.strategy_watching else "retry", context.gameplay_phase.value,
-                    context.strategy_scrolls, self._clock() - context.station_progress_at, reason)
+                    context.strategy_scrolls, self._clock() - context.station_progress_at, reason,
+                    ("disabled" if context.strategy_watching and context.station_retry_at is None
+                     else max(0., (context.station_retry_at or 0.) - self._clock())))
         context.invalidate_viewport()
         context.strategy_seek = context.strategy_reacquiring = True
         context.strategy_pan_after_miss = False
@@ -1655,53 +1724,157 @@ class _HandlersMixin:
     def _at_saved_endpoint(
         self, frame: np.ndarray, targets: list[MatchCandidate],
     ) -> list[MatchCandidate]:
-        endpoint = self.context.strategy_endpoint
-        if endpoint is not None and targets:
-            reference = self._strategy_endpoint_frame
-            if reference is None:
-                return []
-            height = min(reference.shape[0], frame.shape[0])
-            before, after = reference[:height], frame[:height]
-            if self._vision.viewport_still(before, after) is not True:
-                shift = self._vision.viewport_translation(before, after)
-                if shift is None or abs(shift[0]) >= ROW_DEDUPE_DISTANCE:
-                    return []
-                endpoint = endpoint[0] + shift[0], endpoint[1] + shift[1]
-            match = flow.station_at_projection(targets, endpoint)
-            return [match] if match is not None else []
-        return targets
+        if self.context.strategy_endpoint is None or not targets:
+            return targets
+        projected = self._project_saved_endpoint(frame)
+        match = flow.station_at_projection(targets, projected) if projected is not None else None
+        return [match] if match is not None else []
 
-    def _visible_arrow_target(self, frame: np.ndarray) -> MatchCandidate | None:
+    def _project_saved_endpoint(self, frame: np.ndarray, *, pan_first: int = 0) -> Point | None:
+        endpoint = self.context.strategy_endpoint
+        reference = self._strategy_endpoint_frame
+        if endpoint is None or reference is None:
+            return None
+        shift = self._station_shift(reference, frame, pan_first=pan_first)
+        return None if shift is None else (endpoint[0] + shift[0], endpoint[1] + shift[1])
+
+    def _station_shift(
+        self, before: np.ndarray, after: np.ndarray, *, pan_first: int = 0,
+    ) -> Point | None:
+        if before.dtype != after.dtype or before.shape[1:] != after.shape[1:]:
+            return None
+        height = min(before.shape[0], after.shape[0])
+        before, after = before[:height], after[:height]
+        last = self.context.gameplay_phase == GameplayPhase.LAST
+        if pan_first and np.array_equal(before, after):
+            pan_first = 0
+        shift = (self._overlap_translation(before, after, (pan_first,))
+                 if last and pan_first else None)
+        if shift is None:
+            if self._vision.viewport_still(before, after) is True:
+                return 0, 0
+            shift = self._vision.viewport_translation(before, after)
+            if shift is None and last:
+                directions = (-pan_first,) if pan_first else (-1, 1)
+                shift = self._overlap_translation(before, after, directions)
+        if shift is None or abs(shift[0]) >= ROW_DEDUPE_DISTANCE:
+            return None
+        return shift
+
+    def _visible_arrow_target(self, frame: np.ndarray) -> _StationArrow | None:
         context = self.context
+        endpoint = context.strategy_endpoint
+        bound_last = context.gameplay_phase == GameplayPhase.LAST and endpoint is not None
         check_first_edge = (context.gameplay_phase == GameplayPhase.FIRST and context.strategy_seek
                             and self._config.strategy.camera_edge_checks_first
                             and not context.strategy_edge_verified)
-        if (not self._config.strategy.enabled or check_first_edge or context.strategy_pan_after_miss
+        if (not self._config.strategy.enabled or check_first_edge
+                or (context.strategy_pan_after_miss and
+                    (not bound_last or context.strategy_unknown_panels))
                 or context.gameplay_phase == GameplayPhase.REVERSE_MIDDLE
-                or context.strategy_anchor is not None):
+                or (context.strategy_anchor is not None and not bound_last)):
             return None
         landing = self._station_landing
-        if (landing is not None and landing.viewport == context.viewport
-                and frame is landing.frame and landing.arrow is not None):
-            arrows = [landing.arrow]
-        else:
-            arrows = self._vision.visible_station_arrows(frame, _MIN_STATION_TARGET_Y)
+        cached = (landing.arrow if landing is not None and landing.viewport == context.viewport
+                  and frame is landing.frame else None)
+        if context.gameplay_phase == GameplayPhase.LAST and endpoint is not None:
+            return self._saved_last_arrow(frame, endpoint, cached)
+        rows: dict[MatchCandidate, tuple[int, int]] = {}
+        arrows = ([cached.target] if cached is not None else
+                  self._full_visible_arrows(frame, rows))
         clickable = [t for t in arrows if self._is_clickable(t.center)]
-        return flow.strategy_target(context, self._at_saved_endpoint(frame, clickable))
+        target = flow.strategy_target(context, self._at_saved_endpoint(frame, clickable),
+                                      y_ranges=rows or None)
+        return _StationArrow(target) if target is not None else None
+
+    def _full_visible_arrows(
+        self, frame: np.ndarray, rows: dict[MatchCandidate, tuple[int, int]],
+    ) -> list[MatchCandidate]:
+        if self.context.gameplay_phase == GameplayPhase.LAST and type(self._vision) is GameVision:
+            return self._vision.visible_station_arrows(frame, _MIN_STATION_TARGET_Y, y_ranges=rows)
+        return self._vision.visible_station_arrows(frame, _MIN_STATION_TARGET_Y)
+
+    def _saved_last_arrow(
+        self, frame: np.ndarray, endpoint: Point, cached: _StationArrow | None,
+    ) -> _StationArrow | None:
+        context = self.context
+        columns = None
+        rows: dict[MatchCandidate, tuple[int, int]] = {}
+        if cached is not None:
+            arrows = [cached.target]
+        elif self._strategy_endpoint_frame is not None and type(self._vision) is GameVision:
+            # Allow both the accepted horizontal camera drift and the projection tolerance.
+            width = 2 * ROW_DEDUPE_DISTANCE
+            columns = (endpoint[0] - width, endpoint[0] + width)
+            arrows = self._vision.visible_station_arrows(frame, _MIN_STATION_TARGET_Y,
+                                                        columns=columns)
+        else:
+            arrows = self._full_visible_arrows(frame, rows)
+        if not arrows and (columns is None or self._station_name is None):
+            return None
+        # An arrow suggests which overlap to measure first. The world pixels prove the motion.
+        hint = next((t.center[1] - endpoint[1] for t in arrows
+                     if abs(t.center[0] - endpoint[0]) < ROW_DEDUPE_DISTANCE
+                     and abs(t.center[1] - endpoint[1]) >= frame.shape[0] // 4), 0)
+        projected = self._project_saved_endpoint(frame, pan_first=(hint > 0) - (hint < 0))
+        if projected is not None:
+            if (not 0 <= projected[0] < self._config.window.width
+                    or self._last_reframe_direction(projected)):
+                return None
+            match = flow.station_at_projection(arrows, projected)
+            arrows = [match] if match is not None else []
+        else:
+            if (self._station_name is None or context.strategy_expected_last is not None
+                    or context.strategy_pan_after_miss):
+                return None
+            if columns is not None:
+                arrows = self._full_visible_arrows(frame, rows)
+            if self._last_probe is not None:
+                previous, tried = self._last_probe
+                if self._watch_camera_still(previous, frame) is False:
+                    self._last_probe = None
+                else:
+                    arrows = [t for t in arrows if all(
+                        math.dist(t.center, p) >= ROW_DEDUPE_DISTANCE for p in tried
+                    )]
+        clickable = [t for t in arrows if self._is_clickable(t.center)]
+        target = flow.strategy_target(context, clickable, y_ranges=rows or None)
+        if target is None:
+            return None
+        anchor = context.strategy_anchor
+        if (anchor is not None and math.dist(target.center, anchor) < ROW_DEDUPE_DISTANCE
+                and (context.strategy_unknown_panels
+                     or self._locked_last_tap == (context.viewport, anchor))):
+            return None
+        return _StationArrow(target, check_name=projected is None)
+
+    def _last_reframe_direction(self, point: Point) -> int:
+        """Return the drag direction that brings LAST back into the tappable world."""
+        zones = self._config.red_icon_zones
+        bottom = min(self._config.window.height, zones.new_level_zone.y_min,
+                     zones.upgrade_zone.y_min)
+        if point[1] >= bottom:
+            return 1
+        if point[1] < _MIN_STATION_TARGET_Y or not self._is_clickable(point):
+            return -1
+        return 0
 
     def _select_visible_arrow(
         self, frame: np.ndarray, *, world_checked: bool = False,
     ) -> State | None:
-        target = self._visible_arrow_target(frame)
-        if target is None:
+        arrow = self._visible_arrow_target(frame)
+        if arrow is None:
             return None
         if not world_checked and (self._localization_panel_bounds(frame) is not None
                                   or self._vision.city_arrival(frame)):
             return None
         context = self.context
-        context.strategy_watching = context.strategy_seek = False
-        context.strategy_fresh_entry = 0
-        return self._select_station(frame, target, visible_arrow=True)
+        if not arrow.check_name:
+            context.strategy_watching = context.strategy_seek = False
+            context.strategy_pan_after_miss = False
+            context.strategy_fresh_entry = 0
+        return self._select_station(frame, arrow.target, visible_arrow=True,
+                                    check_name=arrow.check_name)
 
     def _localization_panel_bounds(self, frame: np.ndarray) -> BoundingBox | None:
         # The native classifier derives every panel state from these same bounds. An
@@ -1955,14 +2128,39 @@ class _HandlersMixin:
             if (transition := self._economy_level_transition(ready_frame)) is not None:
                 return transition
         context = self.context
-        self._station_tap = None
+        # A confirmed unaffordable panel gets its economy pass before trying the same arrow.
+        self._station_tap = self._locked_last_tap = None
         if context.cash_detour == CashDetour.DUE:
             self._try_cash_detour(ready_frame)
             return State.FIND_RED_ICONS
         if (visible := self._select_visible_arrow(ready_frame, world_checked=True)) is not None:
             return visible
+        if (context.gameplay_phase == GameplayPhase.LAST and context.strategy_endpoint is not None
+                and not context.strategy_reacquiring and context.strategy_failed_passes < 2):
+            projected = self._project_saved_endpoint(ready_frame)
+            if projected is not None and self._last_reframe_direction(projected):
+                return self._reframe_strategy_target(ready_frame, projected)
         if context.strategy_watching:
-            return self._watch_station(ready_frame)
+            if (context.station_retry_at is None or self._clock() < context.station_retry_at
+                    or not self._config.resume.enabled
+                    or self._vision.find_close_buttons(ready_frame)
+                    or not self._vision.restaurant_world_visible(ready_frame)):
+                gestures = context.strategy_scrolls
+                state = self._watch_station(ready_frame)
+                if context.station_retry_at is not None and context.strategy_scrolls > gestures:
+                    # The existing return to the phase edge belongs to the unfinished pass.
+                    context.station_retry_at = self._clock() + context.station_retry_delay
+                return state
+            # Keep the proven phase and its endpoint. Grant one ordinary, bounded pass.
+            context.station_retry_at = None
+            context.station_retry_delay = min(300., 2 * context.station_retry_delay)
+            context.strategy_watching = context.strategy_edge_verified = False
+            context.strategy_seek = context.strategy_reacquiring = True
+            context.strategy_failed_passes = 1
+            context.strategy_scrolls = context.strategy_stationary_count = 0
+            self._station_watch_frame = self._station_watch_target = self._station_landing = None
+            logger.info("Retrying bounded station search phase=%s reason=exhausted search",
+                        context.gameplay_phase.value)
         if (context.strategy_unknown_panels and context.strategy_anchor is not None
                 and context.strategy_endpoint is not None):
             # Keep the tap point excluded during dismissal. Now require fresh endpoint markers.
@@ -2057,12 +2255,19 @@ class _HandlersMixin:
             return None
         height = min(before.shape[0], after.shape[0])
         still = self._vision.viewport_still(before[:height], after[:height])
-        if still is not None or type(self._vision) is not GameVision:
+        if still is not None:
             return still
+        return False if self._overlap_translation(before, after, (-1, 1)) is not None else None
+
+    def _overlap_translation(
+        self, before: np.ndarray, after: np.ndarray, directions: tuple[int, ...],
+    ) -> Point | None:
+        if type(self._vision) is not GameVision:
+            return None
         # On a large vertical pan the common world may cover under half the screen. Require
         # two different overlaps to agree on the same displacement relative to the full view.
-        height = min(height, self._config.capture_regions.max_search_y)
-        for direction in (-1, 1):
+        height = min(before.shape[0], after.shape[0], self._config.capture_regions.max_search_y)
+        for direction in directions:
             estimate = None
             for offset in (height // 2, height * 2 // 5):
                 if direction < 0:
@@ -2088,7 +2293,7 @@ class _HandlersMixin:
                     quadrants = (tile for row in np.array_split(matches, 2)
                                  for tile in np.array_split(row, 2, axis=1))
                     if all(cv2.countNonZero(tile) * 2 > tile.size for tile in quadrants):
-                        return False
+                        return dx, dy
                 estimate = dx, dy
         return None
 
@@ -2171,10 +2376,12 @@ class _HandlersMixin:
 
     def _select_station(
         self, fresh: np.ndarray, target: MatchCandidate, *, visible_arrow: bool = False,
+        check_name: bool = False,
     ) -> State:
         context = self.context
         if context.strategy_endpoint is None:
             self._station_name = self._first_max_name = None
+            self._last_probe = None
         if context.gameplay_phase != GameplayPhase.REVERSE_MIDDLE and not visible_arrow:
             # Keep the most recent confirmed projection as the next displacement reference.
             context.strategy_endpoint = target.center
@@ -2182,13 +2389,14 @@ class _HandlersMixin:
         if target.center[1] < _MIN_STATION_TARGET_Y or not self._is_clickable(target.center):
             # Leave room above the station for a complete Level/MAX panel below the HUD.
             return self._reframe_strategy_target(fresh, target.center)
-        if context.strategy_reacquiring:
-            logger.info("Station search reacquired phase=%s gestures=%d",
-                        context.gameplay_phase.value, context.strategy_scrolls)
-            context.strategy_reacquiring = False
-        context.strategy_scrolls = 0
-        context.strategy_stationary_count = 0
-        context.strategy_expected_last = None
+        self._checking_last_name = check_name
+        if not check_name:
+            if context.strategy_reacquiring:
+                logger.info("Station search reacquired phase=%s gestures=%d",
+                            context.gameplay_phase.value, context.strategy_scrolls)
+                context.strategy_reacquiring = False
+            context.strategy_scrolls = context.strategy_stationary_count = 0
+            context.strategy_expected_last = None
         context.strategy_anchor = target.center
         context.target_viewport = context.viewport
         context.red_icons = [target]
@@ -2208,8 +2416,11 @@ class _HandlersMixin:
         if endpoint and context.strategy_scrolls >= self._config.strategy.viewport_limit:
             return self._retry_last_reframe("reframe gesture limit reached", frame)
         frame = frame.copy()
+        direction = -1
+        if context.gameplay_phase == GameplayPhase.LAST:
+            direction = self._last_reframe_direction(point) or -1
         moved = self._strategy_scroll(
-            -1, frame, shorter=endpoint and context.strategy_short_last_reframe,
+            direction, frame, shorter=endpoint and context.strategy_short_last_reframe,
         )
         if moved is None:
             if (endpoint and not self._stop_requested.is_set()
@@ -2219,9 +2430,14 @@ class _HandlersMixin:
         if endpoint:
             if not moved:
                 return self._retry_last_reframe("camera did not move", frame)
-            after = self._vision.capture(max_y=frame.shape[0])
-            shift = self._vision.viewport_translation(frame, after)
-            if shift is None or abs(shift[0]) >= ROW_DEDUPE_DISTANCE or shift[1] <= 0:
+            landing = self._station_landing
+            if (context.gameplay_phase == GameplayPhase.LAST and landing is not None
+                    and landing.viewport == context.viewport):
+                after, shift = landing.frame, landing.shift
+            else:
+                after = self._vision.capture(max_y=frame.shape[0])
+                shift = self._vision.viewport_translation(frame, after)
+            if shift is None or abs(shift[0]) >= ROW_DEDUPE_DISTANCE or direction * shift[1] >= 0:
                 return self._retry_last_reframe("camera displacement could not be verified", after)
             context.strategy_expected_last = (point[0] + shift[0], point[1] + shift[1])
             context.strategy_endpoint = context.strategy_expected_last

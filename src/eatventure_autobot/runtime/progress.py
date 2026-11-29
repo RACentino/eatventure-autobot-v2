@@ -25,6 +25,7 @@ STATION_ORDERS = ("strict", "cash-relief")
 BOOST_SAMPLE_INTERVAL_S = 5.0
 BOOST_EVIDENCE_MAX_AGE_S = 15.0
 _DAY_SECONDS = 24 * 60 * 60
+_MAX_WRITE_RETRY_SECONDS = 60.0
 
 
 def candidate_identity(config: BotConfig, fingerprint: str) -> tuple[str, str]:
@@ -67,6 +68,8 @@ class ProgressLedger:
         self._clock, self._wall_clock = clock, wall_clock
         self._at, self._wall = clock(), wall_clock()
         self._saved_at = self._at
+        self._retry_at: float | None = None
+        self._retry_delay = 0.0
         self.category = "manual"
         self.boost = BoostLevel.UNKNOWN
         self._boost_observed_at = self._at
@@ -88,8 +91,12 @@ class ProgressLedger:
             raise RuntimeError(f"Another bot owns progress summary: {path}") from None
         self.data: dict[str, Any] = {"version": 1, "candidates": {}}
         try:
-            if path.exists():
-                self.data = json.loads(path.read_text())
+            try:
+                contents = path.read_text()
+            except FileNotFoundError:
+                pass
+            else:
+                self.data = json.loads(contents)
                 self._validate_summary()
         except Exception:
             self._lock_file.close()
@@ -139,7 +146,6 @@ class ProgressLedger:
         self._pending_city: dict[str, Any] | None = None
         self._pending_order = self.station_order
         self._pending_station_count = 0
-        self._confirmation_needs_save = False
 
     def _validate_summary(self) -> None:
         if self.data.get("version") != 1 or not isinstance(self.data.get("candidates"), dict):
@@ -164,7 +170,9 @@ class ProgressLedger:
             })
             bucket[self.category] += seconds
 
-    def checkpoint(self, category: str | None = None, boost: BoostLevel | None = None) -> None:
+    def checkpoint(
+        self, category: str | None = None, boost: BoostLevel | None = None, *, persist: bool = True,
+    ) -> None:
         if category is not None and category not in CATEGORIES:
             raise ValueError(f"Unknown runtime category: {category}")
         category_changed = category is not None and category != self.category
@@ -201,7 +209,7 @@ class ProgressLedger:
         if save_change:
             logger.info("Runtime category=%s candidate=%s boost=%s loadout=%s",
                         self.category, self.identity, self.boost.value, self.record["loadout"])
-        if save_change or (self.detailed and now - self._saved_at >= 5):
+        if persist and (save_change or (self.detailed and now - self._saved_at >= 5)):
             self.save()
 
     def transition_attempt(self) -> None:
@@ -215,11 +223,7 @@ class ProgressLedger:
     def cancel_transition(self) -> None:
         if self.record["pending_transition"]:
             self.record["pending_transition"] = False
-            try:
-                self.save()
-            except Exception:
-                self.record["pending_transition"] = True
-                raise
+            self.save()
             if self._pending_city is not None and self._pending_city is self._city:
                 # The restaurant may have changed unseen during the confirmation timeout.
                 self.interrupt_city()
@@ -242,10 +246,6 @@ class ProgressLedger:
 
     def confirm_transition(self) -> bool:
         if not self.record["pending_transition"]:
-            if self._confirmation_needs_save:
-                self.save()
-                self._confirmation_needs_save = False
-                return True
             return False
         self.checkpoint()
         self.record["pending_transition"] = False
@@ -278,9 +278,7 @@ class ProgressLedger:
                 "active": 0.0, "recovery": 0.0, "completions": 0,
             })
             bucket["completions"] += 1
-        self._confirmation_needs_save = True
         self.save()
-        self._confirmation_needs_save = False
         return True
 
     def station_maxed(self) -> None:
@@ -360,8 +358,28 @@ class ProgressLedger:
             }
         self.save()
 
+    def retry_pending(self) -> None:
+        if self._retry_at is not None and self._clock() >= self._retry_at:
+            self.save()
+
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self._closed:
+            raise RuntimeError(f"Progress ledger is closed: {self.path}")
+        if self._retry_at is not None and self._clock() < self._retry_at:
+            return
+        try:
+            self._write_atomic()
+        except OSError as exc:
+            self._retry_delay = min(_MAX_WRITE_RETRY_SECONDS, max(1.0, 2 * self._retry_delay))
+            self._retry_at = self._clock() + self._retry_delay
+            logger.warning("Progress write failed for %s (%s). Retrying in %.0f s",
+                           self.path, exc, self._retry_delay)
+        else:
+            self._saved_at = self._clock()
+            self._retry_at = None
+            self._retry_delay = 0.0
+
+    def _write_atomic(self) -> None:
         temporary: str | None = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", dir=self.path.parent, delete=False) as out:
@@ -369,17 +387,28 @@ class ProgressLedger:
                 json.dump(self.data, out, sort_keys=True, allow_nan=False)
                 out.flush()
                 os.fsync(out.fileno())
+            if not os.path.samestat(os.fstat(self._lock_file.fileno()),
+                                    os.stat(self._lock_file.name)):
+                raise OSError("Progress directory no longer contains the held lock")
             os.replace(temporary, self.path)
-            self._saved_at = self._clock()
+            temporary = None
         finally:
-            if temporary is not None and os.path.exists(temporary):
-                os.unlink(temporary)
+            if temporary is not None:
+                try:
+                    Path(temporary).unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("Could not remove temporary progress file %s (%s)",
+                                   temporary, exc)
 
     def close(self) -> None:
         if not self._closed:
             try:
-                self.checkpoint()
+                self.checkpoint(persist=False)
+                self._retry_at = None  # Allow a final write during backoff.
                 self.save()
+                if self._retry_at is not None:
+                    logger.error("Progress unsaved at shutdown for %s (%d confirmed restaurants "
+                                 "in memory)", self.path, self.record["completions"])
             finally:
                 self._closed = True
                 self._lock_file.close()
