@@ -1472,7 +1472,7 @@ class _HandlersMixin:
             return State.UPGRADE_STATS
         context.strategy_failed_passes += 1
         context.strategy_watching = context.strategy_failed_passes >= 2
-        if context.strategy_watching:
+        if context.strategy_watching and context.gameplay_phase == GameplayPhase.REVERSE_MIDDLE:
             if frame is None:
                 frame = self._strategy_target_frame
             self._station_watch_frame = None if frame is None else frame.copy()
@@ -1481,6 +1481,8 @@ class _HandlersMixin:
             if target is None and landing is not None and landing.viewport == context.viewport:
                 target = flow.strategy_target(context, landing.targets)
             self._station_watch_target = self._watch_candidate(target)
+        else:
+            self._station_watch_frame = self._station_watch_target = None
         logger.info("Station search %s phase=%s gestures=%d station_progress_age_s=%.1f reason=%s",
                     "watch" if context.strategy_watching else "retry", context.gameplay_phase.value,
                     context.strategy_scrolls, self._clock() - context.station_progress_at, reason)
@@ -1685,7 +1687,11 @@ class _HandlersMixin:
                     target = confirmed_target()
                     if target == latest:
                         return fresh, target
-        return fresh, confirmed_target()
+        target = confirmed_target()
+        if (context.strategy_watching and context.gameplay_phase != GameplayPhase.REVERSE_MIDDLE
+                and target not in views[-1]):
+            return fresh, None  # A returning endpoint must still be visible.
+        return fresh, target
 
     def _strategy_locate(self, frame: np.ndarray) -> State:
         ready_frame = self._dismiss_station_panel(frame)
@@ -1765,16 +1771,41 @@ class _HandlersMixin:
             return None
         return target
 
+    def _position_at_watch_edge(self, frame: np.ndarray) -> bool:
+        """Verify the phase edge or take one step toward it within the watch return budget."""
+        context = self.context
+        if context.strategy_edge_verified and self._same_station_view(self._strategy_edge_frame,
+                                                                     frame):
+            return True
+        if not context.strategy_seek or context.gameplay_phase == GameplayPhase.REVERSE_MIDDLE:
+            return False
+        landing = self._station_landing
+        if context.strategy_stationary_count and (
+            landing is None or landing.viewport != context.viewport
+            or not self._same_station_view(landing.frame, frame)
+        ):
+            context.strategy_stationary_count = 0
+        if context.strategy_stationary_count >= 2:
+            context.strategy_edge_verified = True
+            self._strategy_edge_frame = frame.copy()
+            return True
+        if context.strategy_scrolls < self._config.strategy.viewport_limit:
+            self._seek_station_edge(frame)
+        return False
+
     def _watch_station(self, frame: np.ndarray) -> State:
         context = self.context
         context.stats_from_find = True
         previous = self._station_watch_frame
         if previous is not None and np.array_equal(previous, frame):
             return State.UPGRADE_STATS
-        self._station_watch_frame = frame.copy()
-        if (context.strategy_endpoint is None and (not context.strategy_edge_verified
-                or not self._same_station_view(self._strategy_edge_frame, frame))):
+        middle = context.gameplay_phase == GameplayPhase.REVERSE_MIDDLE
+        if middle:
+            self._station_watch_frame = frame.copy()
+        if context.strategy_endpoint is None and not self._position_at_watch_edge(frame):
             return State.UPGRADE_STATS
+        if not middle:
+            context.strategy_seek = False
         observation = self._observe_station_targets(frame, fresh_entry=False, prefer_visible=True)
         if isinstance(observation, State):
             return observation
@@ -1783,9 +1814,12 @@ class _HandlersMixin:
         fresh, target = observation
         if not self._same_station_view(frame, fresh):
             return State.UPGRADE_STATS
+        if not middle:
+            # Only a completed observation of unchanged pixels can suppress a later scan.
+            self._station_watch_frame = frame.copy() if np.array_equal(frame, fresh) else None
         target = self._watch_candidate(target)
         last, self._station_watch_target = self._station_watch_target, target
-        if (previous is None or target is None or (last is not None
+        if (target is None or (middle and previous is None) or (last is not None
                 and target.template_name == last.template_name
                 and math.dist(target.center, last.center) < ROW_DEDUPE_DISTANCE)):
             return State.UPGRADE_STATS
