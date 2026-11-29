@@ -98,6 +98,7 @@ class _StationLanding(NamedTuple):
     viewport: int
     frame: np.ndarray
     targets: list[MatchCandidate]
+    arrow: MatchCandidate | None = None
 
 
 class _SettlingControl(NamedTuple):
@@ -127,6 +128,7 @@ class _HandlersMixin:
     _strategy_target_frame: np.ndarray | None
     _strategy_endpoint_frame: np.ndarray | None = None
     _station_landing: _StationLanding | None = None
+    _queued_station_arrow: MatchCandidate | None = None
     _station_tap: tuple[int, Point] | None = None
     _station_name: np.ndarray | None = None
     _first_max_name: np.ndarray | None = None
@@ -343,25 +345,48 @@ class _HandlersMixin:
 
     def _handle_click_red_icon(self) -> State:
         target = flow.current_red_icon_target(self.context)
+        queued, self._queued_station_arrow = self._queued_station_arrow, None
         if target is None:
             return State.OPEN_BOXES
+        priority = target is queued
+        checked_frame = None
         if self._config.strategy.enabled and self.context.target_viewport != self.context.viewport:
+            if priority:
+                return self._discard_arrow()
             return State.FIND_RED_ICONS
         if self._config.strategy.enabled:
             self._station_tap = None
+            popup_checked = self._asset_frame is not None
             world = self._capture_first_asset_frame(self._config.window.height)
+            reference = self._strategy_target_frame
+            unchanged = priority and reference is not None and np.array_equal(reference, world)
             if (target.center != self.context.strategy_anchor
-                    or not self._same_station_view(self._strategy_target_frame, world)
-                    or self._localization_panel_bounds(world) is not None):
+                    or (not unchanged and (not self._same_station_view(reference, world)
+                                           or self._localization_panel_bounds(world) is not None))):
+                if priority:
+                    return self._discard_arrow()
                 return State.FIND_RED_ICONS
+            if priority:
+                if not popup_checked and self._vision.find_close_buttons(world):
+                    return self._discard_arrow()
+                if not unchanged and (self._vision.city_arrival(world)
+                                      or self._economy_level_transition(world) is not None):
+                    return self._discard_arrow()
+                current = self._vision.station_arrow_near(world, target.center)
+                if (current is None or math.dist(current.center, target.center) > 6
+                        or current.center[1] < _MIN_STATION_TARGET_Y
+                        or not self._is_clickable(current.center)):
+                    return self._discard_arrow()
+                target = current
+                self.context.strategy_anchor = target.center
+                self.context.red_icons = [target]
+                checked_frame = world
             self._strategy_target_frame = world.copy()
         if isinstance(self._vision, GameVision) and not self._vision.confirm_faint_red_icon(
-            target, shifted=self._config.strategy.enabled,
+            target, shifted=self._config.strategy.enabled, frame=checked_frame,
         ):
             if self._config.strategy.enabled:
-                self.context.strategy_anchor = self.context.target_viewport = None
-                self._strategy_target_frame = None
-                return State.FIND_RED_ICONS
+                return self._discard_arrow()
             return flow.decide_click_red_icon(self.context, False)
         offset_x, offset_y = (
             (0, 0) if self._config.strategy.enabled else self._config.red_icon.offset
@@ -370,9 +395,19 @@ class _HandlersMixin:
         # Verified v1 behavior: a plain click() (with its post-click delay), not precise_click();
         # CHECK_UNLOCK already does the scrcpy settle when it opens.
         clicked = self._input.click(x, y)
+        if not clicked and priority:
+            return self._discard_arrow()
         if clicked and self._config.strategy.enabled:
             self._station_tap = self.context.viewport, target.center
         return flow.decide_click_red_icon(self.context, clicked)
+
+    def _discard_arrow(self) -> State:
+        self.context.red_icons.clear()
+        self.context.strategy_anchor = self.context.target_viewport = None
+        self._strategy_target_frame = None
+        if self.context.strategy_endpoint is None:
+            self.context.strategy_seek = True
+        return State.FIND_RED_ICONS
 
     def _opening_station_panel(self, duration: float) -> tuple[np.ndarray, StationPanelRead] | None:
         """Confirm a newly opened station, then reuse the pixels that established readiness."""
@@ -646,16 +681,20 @@ class _HandlersMixin:
                                  and not _same_name(self._station_name, name))
                     or (panel == StationPanel.MAX and name is None)):
                 panel = StationPanel.UNKNOWN
-            elif (panel == StationPanel.MAX and self._station_name is None
-                  and context.gameplay_phase != GameplayPhase.REVERSE_MIDDLE
-                  and not _same_name(self._first_max_name, name)):
-                # Another clear world and successful tap must independently reopen it.
-                self._first_max_name = name
-                panel = StationPanel.UNKNOWN
             elif panel != StationPanel.UNKNOWN:
-                if name is not None:
-                    self._station_name = name
-                context.strategy_failed_passes = 0
+                if context.gameplay_phase != GameplayPhase.REVERSE_MIDDLE:
+                    context.strategy_endpoint = anchor
+                    self._strategy_endpoint_frame = self._strategy_target_frame
+                if (panel == StationPanel.MAX and self._station_name is None
+                        and context.gameplay_phase != GameplayPhase.REVERSE_MIDDLE
+                        and not _same_name(self._first_max_name, name)):
+                    # Another clear world and successful tap must independently reopen it.
+                    self._first_max_name = name
+                    panel = StationPanel.UNKNOWN
+                else:
+                    if name is not None:
+                        self._station_name = name
+                    context.strategy_failed_passes = 0
 
         if panel == StationPanel.UNKNOWN:
             self._station_tap = None
@@ -934,6 +973,12 @@ class _HandlersMixin:
             return State.TRANSITION_LEVEL
         return self._candidate_renovation_footer(frame)
 
+    def _economy_priority(
+        self, frame: np.ndarray, *, button_max_y: int | None = None,
+    ) -> State | None:
+        transition = self._economy_level_transition(frame, button_max_y=button_max_y)
+        return transition or self._select_visible_arrow(frame)
+
     def _handle_upgrade_stats(self) -> State:
         # Consumed on every entry, even through the idle-click bail-out below, so it can't go stale.
         from_find = self.context.stats_from_find
@@ -942,7 +987,7 @@ class _HandlersMixin:
         if not self._click_idle():
             return State.OPEN_BOXES
         frame = self._capture_first_asset_frame(self._config.capture_regions.extended_search_y)
-        transition = self._economy_level_transition(
+        transition = self._economy_priority(
             frame, button_max_y=self._config.capture_regions.max_search_y,
         )
         if transition is not None:
@@ -952,7 +997,7 @@ class _HandlersMixin:
         stats_seen = badge != "absent"
         if badge == "pulse":
             fresh = self._vision.capture()
-            transition = self._economy_level_transition(
+            transition = self._economy_priority(
                 fresh, button_max_y=self._config.capture_regions.max_search_y,
             )
             if transition is not None:
@@ -1019,7 +1064,7 @@ class _HandlersMixin:
         if config.measurement.detailed:
             self._record_box_scan()
         fast_mode = self._vision.fast_red_icon_mode if config.strategy.enabled else None
-        if (transition := self._economy_level_transition(frame)) is not None:
+        if (transition := self._economy_priority(frame)) is not None:
             return transition
         boxes = self._boxes_to_open(frame)
         if not boxes and not after_scroll and config.scrcpy_recovery.enabled:
@@ -1030,7 +1075,7 @@ class _HandlersMixin:
                 if (empty is None or self._config is not config
                         or self._vision.fast_red_icon_mode != fast_mode
                         or frame.dtype != empty.dtype or not np.array_equal(frame, empty)):
-                    if (transition := self._economy_level_transition(frame)) is not None:
+                    if (transition := self._economy_priority(frame)) is not None:
                         return transition
                     boxes = self._boxes_to_open(frame)
 
@@ -1102,7 +1147,7 @@ class _HandlersMixin:
                         and self._vision.find_close_buttons(frame)):
                     return opened, None
                 if (lid or self._config.strategy.enabled) and (
-                    transition := self._economy_level_transition(frame)
+                    transition := self._economy_priority(frame)
                 ) is not None:
                     return opened, transition
                 fresh = self._boxes_to_open(frame, overlapping=box.bounding_box)
@@ -1450,21 +1495,29 @@ class _HandlersMixin:
             still_samples = (still_samples + 1
                              if self._vision.viewport_still(previous, current) is True else 0)
             if still_samples >= _VIEWPORT_REQUIRED_STILL_SAMPLES:
-                # Finish the ordinary asset cycle before another camera gesture.
                 self.context.stats_from_find = True
                 self.context.scan_boxes_after_scroll = True
+                context.strategy_pan_after_miss = False
+                arrow = self._visible_arrow_target(current)
                 self._station_landing = _StationLanding(
-                    context.viewport, current, self._strategy_targets(current),
+                    context.viewport, current.copy(),
+                    [arrow] if arrow is not None else self._strategy_targets(current), arrow,
                 )
                 return self._vision.viewport_still(before, current) is not True
             previous = current
         raise _ViewportError("Station viewport did not settle; recalibrate scroll pauses")
 
     def _handle_strategy_find(self, frame: np.ndarray) -> State:
+        viewport = self.context.viewport
         try:
-            return self._strategy_locate(frame)
+            state = self._strategy_locate(frame)
         except _StationSearchSpent as exc:
             return self._retry_station_pass(str(exc), frame)
+        landing = self._station_landing
+        if (state == State.UPGRADE_STATS and landing is not None and landing.arrow is not None
+                and viewport != self.context.viewport == landing.viewport):
+            return self._economy_priority(landing.frame) or state
+        return state
 
     def _retry_station_pass(self, reason: str, frame: np.ndarray | None = None) -> State:
         context = self.context
@@ -1527,6 +1580,11 @@ class _HandlersMixin:
                 for known in targets
             ):
                 targets.append(target)
+        return self._at_saved_endpoint(frame, targets)
+
+    def _at_saved_endpoint(
+        self, frame: np.ndarray, targets: list[MatchCandidate],
+    ) -> list[MatchCandidate]:
         endpoint = self.context.strategy_endpoint
         if endpoint is not None and targets:
             reference = self._strategy_endpoint_frame
@@ -1542,6 +1600,38 @@ class _HandlersMixin:
             match = flow.station_at_projection(targets, endpoint)
             return [match] if match is not None else []
         return targets
+
+    def _visible_arrow_target(self, frame: np.ndarray) -> MatchCandidate | None:
+        context = self.context
+        check_first_edge = (context.gameplay_phase == GameplayPhase.FIRST and context.strategy_seek
+                            and self._config.strategy.camera_edge_checks_first
+                            and not context.strategy_edge_verified)
+        if (not self._config.strategy.enabled or check_first_edge or context.strategy_pan_after_miss
+                or context.gameplay_phase == GameplayPhase.REVERSE_MIDDLE
+                or context.strategy_anchor is not None):
+            return None
+        landing = self._station_landing
+        if (landing is not None and landing.viewport == context.viewport
+                and frame is landing.frame and landing.arrow is not None):
+            arrows = [landing.arrow]
+        else:
+            arrows = self._vision.visible_station_arrows(frame, _MIN_STATION_TARGET_Y)
+        clickable = [t for t in arrows if self._is_clickable(t.center)]
+        return flow.strategy_target(context, self._at_saved_endpoint(frame, clickable))
+
+    def _select_visible_arrow(
+        self, frame: np.ndarray, *, world_checked: bool = False,
+    ) -> State | None:
+        target = self._visible_arrow_target(frame)
+        if target is None:
+            return None
+        if not world_checked and (self._localization_panel_bounds(frame) is not None
+                                  or self._vision.city_arrival(frame)):
+            return None
+        context = self.context
+        context.strategy_watching = context.strategy_seek = False
+        context.strategy_fresh_entry = 0
+        return self._select_station(frame, target, visible_arrow=True)
 
     def _localization_panel_bounds(self, frame: np.ndarray) -> BoundingBox | None:
         # The native classifier derives every panel state from these same bounds. An
@@ -1641,7 +1731,7 @@ class _HandlersMixin:
             return frame, None
 
         observed_at = self._clock()
-        if (landing is not None and landing.viewport == context.viewport
+        if (landing is not None and landing.arrow is None and landing.viewport == context.viewport
                 and np.array_equal(landing.frame, frame)):
             views = [landing.targets]
         else:
@@ -1697,11 +1787,15 @@ class _HandlersMixin:
         ready_frame = self._dismiss_station_panel(frame)
         if ready_frame is None:
             return State.FIND_RED_ICONS
-        if (ready_frame is not frame
-                and (renovation := self._candidate_renovation_footer(ready_frame)) is not None):
-            return renovation
+        if ready_frame is not frame:
+            if self._handle_city_arrival(ready_frame):
+                return State.FIND_RED_ICONS
+            if (transition := self._economy_level_transition(ready_frame)) is not None:
+                return transition
         context = self.context
         self._station_tap = None
+        if (visible := self._select_visible_arrow(ready_frame, world_checked=True)) is not None:
+            return visible
         if context.strategy_watching:
             return self._watch_station(ready_frame)
         if (context.strategy_unknown_panels and context.strategy_anchor is not None
@@ -1716,13 +1810,12 @@ class _HandlersMixin:
             moved = self._strategy_scroll(direction, ready_frame)
             if moved is None:
                 return State.FIND_RED_ICONS
-            context.strategy_pan_after_miss = False
             return State.UPGRADE_STATS
         if (context.strategy_anchor is not None and context.target_viewport == context.viewport
                 and context.red_icons):
             return self._reuse_station_anchor(ready_frame, context.strategy_anchor)
 
-        # ponytail: only confirmed arrivals reset the camera; manual resumes retain the sweep.
+        # Confirmed arrivals allow bounded probes while starter crates are being built.
         fresh_entry = (context.strategy_fresh_entry > 0
                        and context.gameplay_phase == GameplayPhase.FIRST)
         context.strategy_fresh_entry = context.strategy_fresh_entry - 1 if fresh_entry else 0
@@ -1751,9 +1844,10 @@ class _HandlersMixin:
                 context.stats_from_find = True
                 return State.UPGRADE_STATS  # Recheck starter crates before the next bounded probe.
             context.strategy_fresh_entry = 0
-            context.strategy_seek = False
-            logger.info("Fresh FIRST verified across observations; skipping camera sweep")
-        if context.strategy_seek and not fresh_entry:
+            if not self._config.strategy.camera_edge_checks_first:
+                context.strategy_seek = False
+                logger.info("Fresh FIRST verified across observations; skipping camera sweep")
+        if context.strategy_seek:
             next_state = self._seek_station_edge(fresh)
             if next_state is not None:
                 return next_state
@@ -1826,11 +1920,13 @@ class _HandlersMixin:
         context.strategy_watching = context.strategy_seek = False
         return self._select_station(fresh, target)
 
-    def _select_station(self, fresh: np.ndarray, target: MatchCandidate) -> State:
+    def _select_station(
+        self, fresh: np.ndarray, target: MatchCandidate, *, visible_arrow: bool = False,
+    ) -> State:
         context = self.context
         if context.strategy_endpoint is None:
             self._station_name = self._first_max_name = None
-        if context.gameplay_phase != GameplayPhase.REVERSE_MIDDLE:
+        if context.gameplay_phase != GameplayPhase.REVERSE_MIDDLE and not visible_arrow:
             # Keep the most recent confirmed projection as the next displacement reference.
             context.strategy_endpoint = target.center
             self._strategy_endpoint_frame = fresh.copy()
@@ -1848,6 +1944,7 @@ class _HandlersMixin:
         context.target_viewport = context.viewport
         context.red_icons = [target]
         self._strategy_target_frame = fresh.copy()
+        self._queued_station_arrow = target if visible_arrow else None
         context.current_red_icon_index = 0
         if context.gameplay_phase == GameplayPhase.LAST:
             logger.info("Selected LAST station at %s (%s)", target.center, target.template_name)

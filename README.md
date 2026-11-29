@@ -43,24 +43,20 @@ managed-launch path.
 
 Start the bot with the commands below; it selects the device before adopting or launching scrcpy.
 See [candidate validation](VALIDATION.md) for the calibration and throughput gates. The default strategy
-maxes the first station, then the last, then the intermediate stations in reverse order. Only a
-visible MAX observation advances a phase; missing or unaffordable buttons do not. Normal runs save confirmed progress and recovery events. Set
+selects a FIRST station, then a LAST station, then works through the intermediate stations in
+reverse order. A confirmed MAX advances the phase. Normal runs save confirmed progress and recovery events. Set
 `EATVENTURE_DETAILED=1` to enable per-state timings, boost sampling, candidate accounting, and
 diagnostic scans. The progress report labels essential-mode records as having partial timing.
 
-Station searches combine stable detections and rank eligible station centers by screen height.
-FIRST chooses the highest center, with the leftmost winning a tie. LAST chooses the lowest
-center, with the rightmost winning a tie. A stable one-pixel difference takes priority.
-If a marker wobbles, stations whose measured height ranges overlap at the endpoint tie vertically.
-FIRST can use a stable visible target. LAST verifies the bottom camera edge before selecting.
-Two identical nonempty target sets finish localization; differing sets use a third view.
-The observation interval includes detection work rather
-than adding an extra delay after it. Searches retain the original down-first 3/3/6/6 sweep and
-check for the station after every settled drag, even at a stationary edge. A responsive
-restaurant keeps scrolling through repeated passes while servicing stats and boxes. A saved
-station that cannot be located across a pass is reacquired from its phase's camera edge.
-`StrategyConfig.camera_edge_checks_first=True` also requires an
-edge check before FIRST.
+When a station is being located, a visible red upgrade arrow gets the next free tap ahead of
+scrolling, crates, or stats. FIRST picks the highest eligible arrow, breaking ties to the left.
+LAST picks the lowest, breaking ties to the right. The bot checks the arrow again immediately
+before pressing. Once the station panel confirms the selection, the bot stays with that station
+through MAX and can service the economy while upgrades are unaffordable.
+
+When a directly tappable arrow is unavailable, the bot searches using station footprints,
+multiple observations, and the 3/3/6/6 camera sweep. It checks again on each settled landing.
+`StrategyConfig.camera_edge_checks_first=True` requires an initial camera-edge check for FIRST.
 
 Managed scrcpy uses the recorded test profile: always-on-top, screen-off, 360×780, no audio,
 stay-awake, H.264, zero video buffering, 12M bitrate, maximum 144 FPS and maximum dimension 1024.

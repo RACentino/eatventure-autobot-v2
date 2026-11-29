@@ -236,6 +236,16 @@ def _partial_arrow_targets(
     return targets
 
 
+def _badge_face_centers(hsv: np.ndarray) -> list[Point]:
+    # A narrower red face separates arrows from touching price text and scenery.
+    red = cv2.bitwise_or(cv2.inRange(hsv, (0, 100, 165), (6, 220, 255)),
+                         cv2.inRange(hsv, (171, 100, 165), (179, 220, 255)))
+    stats = cv2.connectedComponentsWithStats(red)[2][1:]
+    sizes = ((stats[:, 2] >= 14) & (stats[:, 2] <= 30) & (stats[:, 3] >= 12)
+             & (stats[:, 3] <= 30) & (stats[:, 4] >= 100))
+    return [(int(x + width // 2), int(y + height // 2)) for x, y, width, height, _ in stats[sizes]]
+
+
 def _shifted(candidate: MatchCandidate, dx: int, dy: int) -> MatchCandidate:
     """A candidate found inside a cropped area, expressed in full-frame coordinates."""
     box = candidate.bounding_box
@@ -800,6 +810,60 @@ class GameVision:
         return int(min(frame.shape[0], self._config.red_icon_zones.new_level_zone.y_min,
                        self._config.red_icon_zones.upgrade_zone.y_min))
 
+    def visible_station_arrows(self, frame: np.ndarray, min_y: int) -> list[MatchCandidate]:
+        """Locate arrow faces first, then score only the small regions around them."""
+        bottom = self._world_bottom(frame)
+        dx, dy = self._config.red_icon.offset
+        if min_y >= bottom:
+            return []
+        hsv = cv2.cvtColor(frame[:bottom], cv2.COLOR_BGR2HSV)
+        centers = _badge_face_centers(hsv)
+        # The shape reader also separates a badge joined to red lettering or furniture.
+        centers.extend((t.center[0] - dx, t.center[1] - dy)
+                       for t in self._positional_arrows(hsv, bottom))
+        found: list[MatchCandidate] = []
+        for x, y in centers:
+            if y + dy < min_y - 6 or any(
+                math.dist((x + dx, y + dy), t.center) <= 8 for t in found
+            ):
+                continue
+            # An arrow has a pale glyph on its red face, even on a dimmed frame.
+            center = hsv[max(0, y - 5):y + 6, max(0, x - 5):x + 6]
+            if cv2.countNonZero(cv2.inRange(center, (0, 0, 160), (179, 100, 255))) < 4:
+                continue
+            target = self.station_arrow_near(frame, (x + dx, y + dy))
+            if (target is not None and target.center[1] >= min_y
+                    and not any(math.dist(target.center, known.center) <= 8 for known in found)):
+                found.append(target)
+        return found
+
+    def station_arrow_near(self, frame: np.ndarray, point: Point) -> MatchCandidate | None:
+        """Re-read a station click point with this mode's template votes and calibrated offset."""
+        dx, dy = self._config.red_icon.offset
+        x, y = point[0] - dx, point[1] - dy
+        region = BoundingBox(x - 8, y - 8, x + 9, y + 9)
+        names = self._active_red_icon_template_names()
+        votes = 1 if self.fast_red_icon_mode else min(self._config.red_icon.min_matches, len(names))
+        hits = self._local_badge_matches(frame, region, names, votes, self.fast_red_icon_mode)
+        if not hits:
+            return None
+        icon = min(hits, key=lambda c: math.dist(c.center, (x, y)))
+        cx, cy = icon.center
+        if not (0 <= cx + dx < frame.shape[1]
+                and _WORLD_SEARCH_TOP <= cy + dy < self._world_bottom(frame)):
+            return None
+        # RedIcon5's crop is centered three pixels right of the white glyph.
+        gx = cx - 3 if icon.template_name == _BADGE_TEMPLATE else cx
+        patch = frame[max(0, cy - 9):cy + 10, max(0, gx - 9):gx + 10]
+        if patch.shape[:2] != (19, 19) or _worker_sleep_glyph(frame, (gx, cy)):
+            return None
+        white_floor = max(160, min(210, round(0.92 * float(patch.max()))))
+        white = cv2.inRange(cv2.cvtColor(patch, cv2.COLOR_BGR2HSV),
+                            (0, 0, white_floor), (179, 75, 255))
+        if _exclamation_glyph(white):
+            return None
+        return _shifted(icon, dx, dy)
+
     def _positional_arrows(
         self, hsv: np.ndarray, bottom: int, row_tops: tuple[int, ...] = (),
     ) -> list[MatchCandidate]:
@@ -1119,7 +1183,6 @@ class GameVision:
         min_matches: int, use_fast: bool, region: BoundingBox | None,
     ) -> None:
         """Spend the wider score range and extra template votes only on unclaimed red faces."""
-        cfg = self._config.red_icon
         left, right = 0, frame.shape[1]
         top, bottom = 0, frame.shape[0]
         if region is not None:
@@ -1128,32 +1191,37 @@ class GameVision:
         if right - left < 16 or bottom - top < 12:
             return
         hsv = cv2.cvtColor(frame[top:bottom, left:right], cv2.COLOR_BGR2HSV)
-        # A narrower red face separates arrows from touching price text and scenery.
-        red = cv2.bitwise_or(cv2.inRange(hsv, (0, 100, 165), (6, 220, 255)),
-                             cv2.inRange(hsv, (171, 100, 165), (179, 220, 255)))
-        stats = cv2.connectedComponentsWithStats(red)[2][1:]
-        sizes = ((stats[:, 2] >= 14) & (stats[:, 2] <= 30) & (stats[:, 3] >= 12)
-                 & (stats[:, 3] <= 30) & (stats[:, 4] >= 100))
-        for x, y, width, height, _ in stats[sizes]:
-            cx, cy = left + int(x + width // 2), top + int(y + height // 2)
+        for x, y in _badge_face_centers(hsv):
+            cx, cy = left + x, top + y
             if any(math.dist((cx, cy), c.center) <= 10 for c in found):
                 continue
             local = BoundingBox(max(left, cx - 8), max(top, cy - 8),
                                 min(right, cx + 9), min(bottom, cy + 9))
-            threshold = self._config.thresholds.red_icon
-            floor = max(0.0, threshold - _LOCAL_BADGE_MARGIN)
-            raw: dict[str, list[MatchCandidate]] = {}
-            matches = self._gather(frame, names, floor, 3, cfg.hsv, min_matches,
-                                   cfg.nms_iou_threshold, search_region=local, raw_by_name=raw,
-                                   strong_badge_threshold=threshold)
-            if not matches and use_fast and _WORLD_SEARCH_TOP <= cy < self._world_bottom(frame):
-                normal = tuple(n for n in cfg.normal_template_names if n in self._loaded)
-                if len(normal) >= cfg.min_matches:
-                    matches = self._gather(frame, normal, floor, 3, cfg.hsv, cfg.min_matches,
-                                           cfg.nms_iou_threshold, search_region=local,
-                                           raw_by_name=raw, strong_badge_threshold=threshold)
+            matches = self._local_badge_matches(
+                frame, local, names, min_matches,
+                use_fast and _WORLD_SEARCH_TOP <= cy < self._world_bottom(frame),
+            )
             if matches:
                 found.append(matches[0])
+
+    def _local_badge_matches(
+        self, frame: np.ndarray, region: BoundingBox, names: tuple[str, ...], votes: int,
+        try_normal: bool,
+    ) -> list[MatchCandidate]:
+        cfg = self._config.red_icon
+        threshold = self._config.thresholds.red_icon
+        floor = max(0.0, threshold - _LOCAL_BADGE_MARGIN)
+        raw: dict[str, list[MatchCandidate]] = {}
+        matches = self._gather(frame, names, floor, 3, cfg.hsv, votes, cfg.nms_iou_threshold,
+                               search_region=region, raw_by_name=raw,
+                               strong_badge_threshold=threshold)
+        if not matches and try_normal:
+            normal = tuple(n for n in cfg.normal_template_names if n in self._loaded)
+            if len(normal) >= cfg.min_matches:
+                return self._gather(frame, normal, floor, 3, cfg.hsv, cfg.min_matches,
+                                    cfg.nms_iou_threshold, search_region=region, raw_by_name=raw,
+                                    strong_badge_threshold=threshold)
+        return matches
 
     def _badge_glyph(self, frame: np.ndarray, center: Point, *, profile_only: bool = False) -> bool:
         x, y = center
@@ -1192,7 +1260,9 @@ class GameVision:
         white = cv2.inRange(patch, (white_floor,) * 3, (255, 255, 255))
         return exclamation or _exclamation_glyph(white)
 
-    def confirm_faint_red_icon(self, target: MatchCandidate, *, shifted: bool) -> bool:
+    def confirm_faint_red_icon(
+        self, target: MatchCandidate, *, shifted: bool, frame: np.ndarray | None = None,
+    ) -> bool:
         """Check a weak queued target against current pixels immediately before its click."""
         cfg = self._config.red_icon
         supplemental = (self.fast_red_icon_mode
@@ -1206,7 +1276,8 @@ class GameVision:
             x -= self._config.red_icon.offset[0]
             y -= self._config.red_icon.offset[1]
         region = BoundingBox(x - 2, y - 2, x + 3, y + 3)
-        frame = self.capture()
+        if frame is None:
+            frame = self.capture()
         if self.find_close_buttons(frame):
             return False
         if supplemental:
