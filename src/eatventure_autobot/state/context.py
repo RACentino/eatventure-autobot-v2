@@ -35,8 +35,65 @@ def _recent() -> deque[int]:
 
 
 @dataclass
+class StationSurvey:
+    # Station coordinates stay in the initial world view. Only measured camera shifts move offset.
+    offset: Point = (0, 0)
+    registered: bool = False
+    best: Point | None = None
+    best_row: int = 0
+    returning: bool = False
+    clear_landings: int = 0
+    stationary: int = 0
+    advanced: bool = False
+    searching_back: bool = False
+    first: tuple[Point, int] | None = None
+    recover_direction: int = 0
+    completed_rows: list[tuple[Point, int]] = field(default_factory=list)
+    helper_started: bool = False
+    timed_out: bool = False
+    deadline: float | None = None
+    paused_seconds: float | None = None
+
+    @staticmethod
+    def same_station(first: Point, second: Point) -> bool:
+        # Switching between a badge and a footprint can shift the tap vertically.
+        return abs(first[0] - second[0]) < ROW_DEDUPE_DISTANCE and abs(first[1] - second[1]) < 29
+
+    def consider(self, rows: dict[MatchCandidate, int], phase: GameplayPhase) -> None:
+        ox, oy = self.offset
+        excluded = [] if phase == GameplayPhase.LAST else [p for p, _ in self.completed_rows]
+        if phase == GameplayPhase.HELPER and self.first is not None:
+            excluded.append(self.first[0])
+        choices = []
+        for target, row in rows.items():
+            point = (target.center[0] - ox, target.center[1] - oy)
+            if not any(self.same_station(point, other) for other in excluded):
+                choices.append((point, row - oy))
+        if phase == GameplayPhase.LAST:
+            # A station can lose its badge after a confirmed MAX.
+            choices.extend(self.completed_rows)
+        old = self.best
+        if old is not None:
+            choices.append((old, self.best_row))
+        if choices:
+            choose = min if phase == GameplayPhase.FIRST else max
+            self.best, self.best_row = choose(choices, key=lambda pair: (pair[1], pair[0][0]))
+        if self.advanced:
+            improved = (old is None or
+                        (self.best is not None and not self.same_station(old, self.best)))
+            self.clear_landings = 0 if improved else self.clear_landings + 1
+            self.advanced = False
+
+    def next_station(self) -> None:
+        self.best = None
+        self.returning = self.advanced = self.searching_back = False
+        self.stationary = self.clear_landings = 0
+
+
+@dataclass
 class FlowContext:
     gameplay_phase: GameplayPhase = GameplayPhase.FIRST
+    survey: StationSurvey = field(default_factory=StationSurvey)
     viewport: int = 0
     target_viewport: int | None = None
     strategy_seek: bool = True
@@ -193,6 +250,7 @@ class FlowContext:
 
     def reset_station_strategy(self, *, observed_arrival: bool = False) -> None:
         self.invalidate_viewport()
+        self.survey = StationSurvey()
         self.gameplay_phase = GameplayPhase.FIRST
         self.cash_detour = CashDetour.READY if observed_arrival else CashDetour.INACTIVE
         self.strategy_endpoint = None

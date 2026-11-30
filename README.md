@@ -43,22 +43,29 @@ recovery. Existing-window device verification currently uses Linux `/proc`; Wind
 managed-launch path.
 
 Start the bot with the commands below; it selects the device before adopting or launching scrcpy.
-See [candidate validation](VALIDATION.md) for the calibration and throughput gates. The default strategy
-selects a FIRST station, then a LAST station, then works through the intermediate stations in
-reverse order. A verified MAX advances the phase. Normal runs save confirmed restaurant clears,
-city boundaries and time spent playing, recovering or paused. If a write fails, the running
-process keeps the latest counts and retries the atomic save. Check the shutdown log for any
-progress that could not be saved.
+See [candidate validation](VALIDATION.md) for calibration and throughput checks.
 
-When a station is being located, a visible red upgrade arrow gets the next free tap ahead of
-scrolling, crates, or stats. FIRST picks the highest eligible arrow, breaking ties to the left.
-LAST picks the lowest, breaking ties to the right. The bot checks the arrow again immediately
-before pressing. Once the station panel confirms the selection, the bot stays with that station
-through MAX and can service the economy while upgrades are unaffordable.
+The default `timed` station order searches upwards for FIRST. It ranks red upgrade arrows and
+station footprints together, including stations high on the screen that need a camera pan before
+a safe tap. FIRST is the highest station, with ties going left. LAST is the lowest, with ties
+going right. The bot remembers a station across measured camera movement and verifies its current
+position before pressing it.
 
-When a directly tappable arrow is unavailable, the bot searches using station footprints,
-multiple observations, and the 3/3/6/6 camera sweep. It checks again on each settled landing.
-`StrategyConfig.camera_edge_checks_first=True` requires an initial camera-edge check for FIRST.
+FIRST gets 120 active seconds from its first verified panel. Set
+`StrategyConfig.first_station_max_timeout_seconds` in `src/eatventure_autobot/domain/config.py`
+to change this window. Fractions of a second are accepted. Zero selects a helper immediately
+when FIRST is unfinished. Stopped time is excluded.
+
+* If FIRST reaches MAX before the deadline, the bot surveys down to the camera limit for LAST.
+* At the deadline, the bot opens another visible unfinished station, preferring the lowest and
+  then rightmost. It searches nearby if necessary and stays with that station through MAX.
+  A restaurant with only one unfinished station continues on FIRST.
+* After the helper reaches MAX, the bot surveys down for LAST, then finishes the remaining
+  stations in reverse order, including a deferred FIRST.
+
+The FIRST survey and the post-helper LAST survey finish after two settled pans reveal no better
+station, or at a verified camera limit. Set `StrategyConfig.camera_edge_checks_first=True` to
+require the full upper camera limit for FIRST. Station selection and camera travel stay bounded.
 
 Managed scrcpy uses the recorded test profile: always-on-top, screen-off, 360×780, no audio,
 stay-awake, H.264, zero video buffering, 12M bitrate, maximum 144 FPS and maximum dimension 1024.
@@ -110,13 +117,14 @@ Borderline crate matches need visible lid slats and confirmation on a fresh capt
 Crates and badges wait for an active station hold or stats burst to finish.
 
 Automatic mirror/environment recovery retains the current MAX-proven phase and discards old
-coordinates. Manual resume and process restart reacquire FIRST. Reconstructing an already-MAX
+tap coordinates. The timed order also retains its route and remaining timer across a manual
+pause. A process restart reacquires FIRST. Reconstructing an already-MAX
 FIRST after personal gameplay or a successful game relaunch remains a limitation when its built
 station cannot be recognized;
 the loot-box counter is never used as a restaurant identifier. For predictable ordering, start
 at a restaurant Open or city Welcome screen.
 
-The November 19 timings were accepted for this implementation: five confirmed restaurants took
+The November 19 run used the earlier station order. Five confirmed restaurants took
 46.08, 76.55, 129.21, 135.70 and 121.35 seconds (101.78-second average). A sixth used another
 352.71 seconds before manual takeover, for 14 minutes 21.59 seconds overall; its completion was
 not confirmed. These results do not establish a complete-city average or 48/72-hour reliability.

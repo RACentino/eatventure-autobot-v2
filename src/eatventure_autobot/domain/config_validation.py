@@ -239,9 +239,11 @@ def validate_telegram(config: TelegramConfig) -> None:
 
 
 def _validate_strategy(config: StrategyConfig) -> None:
-    if config.order_mode not in ("strict", "cash-relief", "compare"):
-        raise ConfigError("strategy.order_mode must be strict, cash-relief or compare")
-    if not config.enabled and config.order_mode != "strict":
+    _positive("strategy.first_station_max_timeout_seconds",
+              config.first_station_max_timeout_seconds)
+    if config.order_mode not in ("timed", "strict", "cash-relief", "compare"):
+        raise ConfigError("strategy.order_mode must be timed, strict, cash-relief or compare")
+    if not config.enabled and config.order_mode in ("cash-relief", "compare"):
         raise ConfigError("Station order comparisons require the calibrated station strategy")
     _fraction("strategy.threshold", config.threshold)
     _fraction("strategy.locked_threshold", config.locked_threshold)

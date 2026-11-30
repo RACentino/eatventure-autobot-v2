@@ -787,6 +787,27 @@ class GameVision:
             frame, outline=outline,
         )
 
+    def survey_station_rows(self, frame: np.ndarray) -> dict[MatchCandidate, int]:
+        """Physical row for ordering; the candidate retains its independently calibrated tap."""
+        rows: dict[MatchCandidate, tuple[int, int]] = {}
+        self.visible_station_arrows(frame, _WORLD_SEARCH_TOP, y_ranges=rows)
+        zones = self._config.forbidden_zones
+        hud = zones.numbered_zones
+        result = {arrow: row[0] for arrow, row in rows.items()
+                  if not any(zone.contains(*arrow.center) for zone in hud)}
+        outline = _station_outline(frame)
+        markers = self.station_targets(frame, outline=outline, markers_only=True)
+        footprints = self.positional_station_targets(frame, outline=outline, footprints_only=True)
+        for target in (*footprints, *markers):
+            if any(zone.contains(*target.center) for zone in hud):
+                continue
+            row_y = (target.center[1] if target.template_name.startswith("stationBuilt")
+                     else target.bounding_box.y_min)
+            if not any(abs(known.center[0] - target.center[0]) < 12 and abs(row - row_y) < 20
+                       for known, row in result.items()):
+                result[target] = row_y
+        return result
+
     def unbuilt_station_targets(self, frame: np.ndarray) -> list[MatchCandidate]:
         """Dashed build slots from both detectors, excluding built stations and upgrade arrows."""
         outline = _station_outline(frame)
@@ -970,7 +991,7 @@ class GameVision:
 
     def station_targets(
         self, frame: np.ndarray, *, outline: np.ndarray | None = None,
-        footprints_only: bool = False,
+        footprints_only: bool = False, markers_only: bool = False,
     ) -> list[MatchCandidate]:
         """Station click points from footprints or the existing arrow-to-station offset."""
         config = self._config.strategy
@@ -1013,7 +1034,7 @@ class GameVision:
                             continue
                     targets.append(candidate)
             targets = self._matcher.suppress_overlaps(targets, 0.3)
-        if footprints_only:
+        if footprints_only or markers_only:
             return targets
         offset_x, offset_y = self._config.red_icon.offset
         margin = self._config.red_icon.fast_min_distance

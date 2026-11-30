@@ -535,7 +535,8 @@ def observe_station(context: FlowContext, panel: StationPanel) -> None:
     context.maxed_positions.add(context.strategy_anchor)
     context.strategy_edge_verified = False
     context.strategy_endpoint = None
-    if context.gameplay_phase == GameplayPhase.FIRST:
+    if (context.gameplay_phase == GameplayPhase.FIRST or
+            (context.gameplay_phase == GameplayPhase.HELPER and context.survey.helper_started)):
         context.gameplay_phase = GameplayPhase.LAST
         context.strategy_short_last_reframe = False
         context.strategy_seek = True

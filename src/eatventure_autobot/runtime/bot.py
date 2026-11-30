@@ -325,12 +325,16 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
                 self._running.set()
             finally:
                 self.starting = False
-            if report:
+            survey = self.context.survey
+            if report and not (self._timed_order() and survey.registered):
                 self.context.reset_station_strategy()
             else:
                 self.context.invalidate_viewport()
                 self.context.strategy_seek = True
                 self.context.strategy_pan_after_miss = False
+            if survey.paused_seconds is not None:
+                survey.deadline = self._clock() + survey.paused_seconds
+                survey.paused_seconds = None
             self.pause_reason = None
             if report or self.context.station_progress_at == 0.0:
                 self.context.station_progress_at = self._clock()
@@ -359,6 +363,10 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         with self._step_lock:
             was_running = self.running
             self._running.clear()
+            survey = self.context.survey
+            if survey.deadline is not None:
+                survey.paused_seconds = max(0., survey.deadline - self._clock())
+                survey.deadline = None
             if was_running and not self._config.measurement.detailed:
                 self._level_active_before_stop = self._active_level_elapsed(time.monotonic())
             self._release_input()
@@ -438,6 +446,11 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
                 self._station_tap = None
                 return True
 
+            if self._expire_first() and self.state in (
+                State.CLICK_RED_ICON, State.CHECK_UNLOCK,
+                State.SEARCH_UPGRADE_STATION, State.HOLD_UPGRADE_STATION,
+            ):
+                self.state = State.FIND_RED_ICONS
             return self._run_state_handler(observed)
         except ObservationError as exc:
             if not self._stop_requested.is_set() and self._retry_station_localization(exc):

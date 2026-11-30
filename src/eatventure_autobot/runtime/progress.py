@@ -21,7 +21,8 @@ from eatventure_autobot.domain.state import BoostLevel
 
 logger = logging.getLogger(__name__)
 CATEGORIES = ("active", "recovery", "manual", "disconnected", "error")
-STATION_ORDERS = ("strict", "cash-relief")
+COMPARISON_ORDERS = ("strict", "cash-relief")
+STATION_ORDERS = (*COMPARISON_ORDERS, "timed")
 BOOST_SAMPLE_INTERVAL_S = 5.0
 BOOST_EVIDENCE_MAX_AGE_S = 15.0
 _DAY_SECONDS = 24 * 60 * 60
@@ -114,12 +115,17 @@ class ProgressLedger:
         self.record["pending_transition"] = False  # never infer an unseen process-gap transition
         self.record["order_mode"] = order_mode
         self.station_order: str = (
-            self.record.get("station_order", "strict") if order_mode == "compare" else order_mode
+            ("cash-relief" if self.record.get("station_order") == "cash-relief" else "strict")
+            if order_mode == "compare" else order_mode
         )
-        self.record.setdefault("orders", {
-            order: {"active_s": 0., "recovery_s": 0., "completions": 0}
-            for order in STATION_ORDERS
-        })
+        orders = self.record.setdefault("orders", {})
+        for order in (STATION_ORDERS if order_mode == "timed" else COMPARISON_ORDERS):
+            orders.setdefault(order, {"active_s": 0., "recovery_s": 0., "completions": 0,
+                                      "completed_cities": 0})
+            if "city_tracking_start_seconds" in self.record:
+                self.record["city_tracking_start_seconds"].setdefault(
+                    order, {"active_s": 0., "recovery_s": 0.},
+                )
         self.record.setdefault("recent_confirmations", [])
         self.record.setdefault("throughput_since", self._wall)
         self.record.setdefault("cities", [])

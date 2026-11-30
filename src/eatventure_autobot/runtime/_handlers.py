@@ -133,6 +133,8 @@ class _HandlersMixin:
     _progress: ProgressLedger | None
     _next_boost_sample: float = 0.0
     _strategy_target_frame: np.ndarray | None
+    _survey_frame: np.ndarray | None = None
+    _timed_first_name: np.ndarray | None = None
     _strategy_endpoint_frame: np.ndarray | None = None
     _station_landing: _StationLanding | None = None
     _queued_station_arrow: MatchCandidate | None = None
@@ -400,6 +402,20 @@ class _HandlersMixin:
                 self.context.strategy_anchor = target.center
                 self.context.red_icons = [target]
                 checked_frame = world
+            if self._timed_order():
+                current = flow.station_at_projection(self._vision.survey_station_rows(world),
+                                                     target.center)
+                if (current is None or math.dist(current.center, target.center) > 6
+                        or self._last_reframe_direction(current.center)
+                        or self._vision.find_close_buttons(world)
+                        or self._vision.city_arrival(world)
+                        or self._economy_level_transition(world) is not None
+                        or self._expire_first()):
+                    return self._discard_arrow()
+                target = current
+                self.context.strategy_anchor = current.center
+                self.context.red_icons = [current]
+                checked_frame = world
             self._strategy_target_frame = world.copy()
         if isinstance(self._vision, GameVision) and not self._vision.confirm_faint_red_icon(
             target, shifted=self._config.strategy.enabled, frame=checked_frame,
@@ -582,6 +598,10 @@ class _HandlersMixin:
             unlock = self._vision.find_unlock_button(frame).best
         if unlock is None or not self._is_clickable(unlock.center):
             return flow.decide_check_unlock(False, None)
+        if self._timed_order():
+            anchor = self.context.strategy_anchor
+            if (anchor is None or self._cash_unlock(frame, anchor) is None or self._expire_first()):
+                return State.FIND_RED_ICONS
         clicked = self._input.click(*unlock.center)
         if clicked:
             self.context.check_unlock_clicks += 1
@@ -650,11 +670,17 @@ class _HandlersMixin:
             station.hold_check_interval_min,
             min(station.hold_check_interval_max, station.verify_search_interval),
         )
+        duration = station.click_hold_max_duration
+        if self.context.survey.deadline is not None:
+            duration = min(duration, self.context.survey.deadline - self._clock())
+            if duration <= 0:
+                self._expire_first()
+                return State.FIND_RED_ICONS
         hold_started = time.monotonic() if self._config.measurement.detailed else None
         held = self._input.hold_at(
             target[0],
             target[1],
-            station.click_hold_max_duration,
+            duration,
             check_interval,
             self._make_disappearance_check(
                 relaxed_threshold,
@@ -705,10 +731,19 @@ class _HandlersMixin:
         anchor = context.strategy_anchor
         tapped = (anchor is not None and context.target_viewport == context.viewport
                   and self._station_tap == (context.viewport, anchor))
+        if self._timed_order() and not tapped:
+            return StationPanel.UNKNOWN
         if tapped or panel == StationPanel.MAX or context.strategy_endpoint is not None:
+            # A cash Unlock is shorter than the Level panel and sits up to 36 px above a slot.
+            slot_panel = (self._timed_order() and bounds is not None and anchor is not None
+                          and bounds.x_max - bounds.x_min == 147
+                          and bounds.y_max - bounds.y_min == 88
+                          and abs(anchor[0] - (bounds.x_min + 73)) <= 16
+                          and 0 <= anchor[1] - bounds.y_max <= 36)
             attached = (tapped and bounds is not None and anchor is not None
                         and bounds.x_min <= anchor[0] <= bounds.x_max
-                        and abs(anchor[1] - bounds.y_max) <= self._config.red_icon.fast_min_distance
+                        and (slot_panel or abs(anchor[1] - bounds.y_max)
+                             <= self._config.red_icon.fast_min_distance)
                         and self._same_station_view(self._strategy_target_frame, frame))
             name = _station_name_ink(frame, bounds) if attached and bounds is not None else None
             invalid_probe = self._checking_last_name and (
@@ -765,6 +800,35 @@ class _HandlersMixin:
                     context.cash_detour = CashDetour.DUE
             elif panel == StationPanel.AFFORDABLE:
                 context.cash_detour = CashDetour.READY
+        if self._timed_order() and tapped:
+            survey = context.survey
+            if survey.best is None:
+                return StationPanel.UNKNOWN
+            if context.gameplay_phase == GameplayPhase.FIRST:
+                if survey.first is None or self._station_name is not None:
+                    self._timed_first_name = self._station_name
+                survey.first = survey.best, survey.best_row
+                if panel != StationPanel.MAX and survey.deadline is None and not survey.timed_out:
+                    timeout = self._config.strategy.first_station_max_timeout_seconds
+                    survey.deadline = self._clock() + timeout
+                if self._expire_first():
+                    return StationPanel.UNKNOWN
+            if (context.gameplay_phase == GameplayPhase.HELPER
+                    and _same_name(self._timed_first_name, self._station_name)):
+                # A changed landmark can shift the inferred slot. The named panel settles identity.
+                survey.first = survey.best, survey.best_row
+                survey.helper_started = False
+                survey.next_station()
+                self._clear_timed_target()
+                return StationPanel.UNKNOWN
+            if context.gameplay_phase == GameplayPhase.HELPER and panel != StationPanel.MAX:
+                survey.helper_started = True
+            if panel == StationPanel.MAX:
+                if not any(survey.same_station(survey.best, p)
+                           for p, _ in survey.completed_rows):
+                    survey.completed_rows.append((survey.best, survey.best_row))
+                survey.deadline = None
+                survey.next_station()
         if panel == StationPanel.MAX:
             new_station = anchor is not None and anchor not in context.maxed_positions
             flow.observe_station(context, panel)
@@ -1563,7 +1627,8 @@ class _HandlersMixin:
                 or not self._vision.restaurant_world_visible(before)):
             self._sleep(self._config.strategy.target_observation_interval)
             return None
-        endpoint = (context.strategy_endpoint if context.gameplay_phase == GameplayPhase.LAST
+        endpoint = (context.strategy_endpoint if not self._timed_order()
+                    and context.gameplay_phase == GameplayPhase.LAST
                     else None)
         same_reference = endpoint is not None and self._same_station_view(
             self._strategy_endpoint_frame, before,
@@ -1618,6 +1683,19 @@ class _HandlersMixin:
                 self.context.scan_boxes_after_scroll = True
                 context.strategy_pan_after_miss = False
                 current = current.copy()
+                if self._timed_order():
+                    survey = context.survey
+                    shift = self._register_survey_view(
+                        current, direction=0 if survey.recover_direction else direction,
+                    )
+                    if shift is not None:
+                        survey.recover_direction = 0
+                    elif not survey.recover_direction:
+                        survey.recover_direction = -direction
+                    self._station_landing = _StationLanding(
+                        context.viewport, current, [], shift=shift,
+                    )
+                    return shift != (0, 0)
                 shift = None
                 if endpoint is not None:
                     shift = self._station_shift(before, current, pan_first=-direction)
@@ -1657,6 +1735,10 @@ class _HandlersMixin:
         context = self.context
         if context.strategy_watching:
             return State.UPGRADE_STATS
+        if self._timed_order():
+            survey = context.survey
+            survey.stationary = survey.clear_landings = 0
+            survey.advanced = survey.searching_back = False
         context.strategy_failed_passes += 1
         context.strategy_watching = context.strategy_failed_passes >= 2
         if context.strategy_watching and self._config.resume.enabled:
@@ -1745,7 +1827,7 @@ class _HandlersMixin:
             return None
         height = min(before.shape[0], after.shape[0])
         before, after = before[:height], after[:height]
-        last = self.context.gameplay_phase == GameplayPhase.LAST
+        last = self._timed_order() or self.context.gameplay_phase == GameplayPhase.LAST
         if pan_first and np.array_equal(before, after):
             pan_first = 0
         shift = (self._overlap_translation(before, after, (pan_first,))
@@ -1768,7 +1850,7 @@ class _HandlersMixin:
         check_first_edge = (context.gameplay_phase == GameplayPhase.FIRST and context.strategy_seek
                             and self._config.strategy.camera_edge_checks_first
                             and not context.strategy_edge_verified)
-        if (not self._config.strategy.enabled or check_first_edge
+        if (not self._config.strategy.enabled or self._timed_order() or check_first_edge
                 or (context.strategy_pan_after_miss and
                     (not bound_last or context.strategy_unknown_panels))
                 or context.gameplay_phase == GameplayPhase.REVERSE_MIDDLE
@@ -1853,7 +1935,8 @@ class _HandlersMixin:
         zones = self._config.red_icon_zones
         bottom = min(self._config.window.height, zones.new_level_zone.y_min,
                      zones.upgrade_zone.y_min)
-        if point[1] >= bottom:
+        if point[1] >= bottom or (self._timed_order()
+                                  and self._config.forbidden_zones.click_zone.contains(*point)):
             return 1
         if point[1] < _MIN_STATION_TARGET_Y or not self._is_clickable(point):
             return -1
@@ -2118,6 +2201,183 @@ class _HandlersMixin:
                 and not self._stop_requested.is_set() and self._input.click(*point)):
             logger.info("Used one cash Unlock at %s while FIRST at %s was locked", second, origin)
 
+    def _timed_order(self) -> bool:
+        return self._config.strategy.enabled and self._config.strategy.order_mode == "timed"
+
+    def _expire_first(self) -> bool:
+        context = self.context
+        survey = context.survey
+        if survey.deadline is None or self._clock() < survey.deadline:
+            return False
+        survey.deadline = None
+        survey.timed_out = True
+        survey.next_station()
+        context.gameplay_phase = GameplayPhase.HELPER
+        self._clear_timed_target()
+        logger.info("FIRST timeout reached; selecting another station to finish")
+        return True
+
+    def _clear_timed_target(self) -> None:
+        context = self.context
+        context.strategy_endpoint = None
+        context.invalidate_viewport()
+        context.strategy_scrolls = context.strategy_unknown_panels = 0
+        context.strategy_failed_passes = 0
+        context.strategy_watching = False
+        self._station_tap = self._station_name = self._first_max_name = None
+        self._queued_station_arrow = None
+
+    def _register_survey_view(self, frame: np.ndarray, *, direction: int = 0) -> Point | None:
+        survey = self.context.survey
+        shift: Point | None = (0, 0)
+        if survey.registered and self._survey_frame is not None:
+            shift = self._station_shift(self._survey_frame, frame, pan_first=-direction)
+        if shift is not None and direction * shift[1] > 0:
+            return None
+        if shift is not None:
+            survey.offset = (survey.offset[0] + shift[0], survey.offset[1] + shift[1])
+            self._survey_frame = frame.copy()
+            survey.registered = True
+        return shift
+
+    def _survey_observation(
+        self, frame: np.ndarray,
+    ) -> tuple[np.ndarray, dict[MatchCandidate, int]] | State:
+        interval = self._config.strategy.target_observation_interval
+        before = frame.copy()
+        rows = self._vision.survey_station_rows(before)
+        views = [rows]
+        mode = self._vision.fast_red_icon_mode
+        for attempt in (1, 2):
+            if not self._sleep(interval):
+                return State.FIND_RED_ICONS
+            fresh = self._vision.capture()
+            if (state := self._economy_level_transition(fresh)) is not None:
+                return state
+            if (self._vision.fast_red_icon_mode != mode or self._vision.find_close_buttons(fresh)
+                    or self._vision.city_arrival(fresh)
+                    or self._localization_panel_bounds(fresh) is not None
+                    or not self._same_station_view(before, fresh)):
+                return State.FIND_RED_ICONS
+            latest = (rows if np.array_equal(before, fresh)
+                      else self._vision.survey_station_rows(fresh))
+            if latest == rows or attempt == 2:
+                break
+            before, rows = fresh.copy(), latest
+            views.append(rows)
+        if not self._vision.restaurant_world_visible(fresh):
+            return State.FIND_RED_ICONS
+        confirmed = {t: row for t, row in latest.items()
+                     if any(abs(row - old_row) <= 6 and math.dist(t.center, old.center) < 12
+                            for view in views for old, old_row in view.items())}
+        return fresh, confirmed
+
+    def _timed_station_search(self, frame: np.ndarray) -> State:
+        context = self.context
+        survey = context.survey
+        self._expire_first()
+        waiting = context.strategy_watching and (
+            context.station_retry_at is None or self._clock() < context.station_retry_at
+        )
+        observation = self._survey_observation(frame)
+        if isinstance(observation, State):
+            return observation
+        fresh, rows = observation
+        if self._register_survey_view(fresh) is None:
+            # Undo an unmeasured pan until the last known world is recognizable again.
+            if waiting:
+                context.stats_from_find = True
+                return State.UPGRADE_STATS
+            direction = survey.recover_direction or (
+                -1 if context.gameplay_phase == GameplayPhase.FIRST else 1
+            )
+            survey.recover_direction = direction
+            reference = fresh.copy()
+            moved = self._strategy_scroll(direction, reference, shorter=True)
+            landing = self._station_landing
+            if moved is None or landing is None:
+                return State.FIND_RED_ICONS
+            if landing.shift is None and self._same_station_view(reference, landing.frame):
+                survey.recover_direction = -direction
+            return State.UPGRADE_STATS
+        survey.recover_direction = 0
+        ox, oy = survey.offset
+        phase = context.gameplay_phase
+        first = phase == GameplayPhase.FIRST
+        previous_best = survey.best
+        if not survey.returning:
+            survey.consider(rows, phase)
+        if context.strategy_watching:
+            expected = ((survey.best[0] + ox, survey.best[1] + oy)
+                        if survey.best is not None else None)
+            observed = (expected is not None and
+                        flow.station_at_projection(rows, expected) is not None)
+            if waiting and not (observed and (survey.returning or survey.best != previous_best)):
+                context.stats_from_find = True
+                return State.UPGRADE_STATS
+            context.strategy_watching = False
+            context.strategy_failed_passes = 1
+            context.station_retry_delay = min(300., 2 * context.station_retry_delay)
+        if not survey.returning:
+            short = ((first and not self._config.strategy.camera_edge_checks_first)
+                     or (phase == GameplayPhase.LAST and survey.timed_out))
+            if survey.best is not None:
+                survey.returning = (phase in (GameplayPhase.HELPER, GameplayPhase.REVERSE_MIDDLE)
+                                    or survey.stationary >= 2
+                                    or (short and survey.clear_landings >= 2))
+                if survey.returning:
+                    survey.stationary = 0  # The return leg can run in the opposite direction.
+            elif survey.stationary >= 2:
+                if survey.searching_back:
+                    if phase != GameplayPhase.HELPER or survey.first is None:
+                        raise _StationSearchSpent("No unfinished station in surveyed world")
+                    context.gameplay_phase = GameplayPhase.FIRST
+                    survey.best, survey.best_row = survey.first
+                    survey.returning = True
+                    logger.info("No other unfinished station found; continuing FIRST")
+                else:
+                    survey.searching_back = True
+                survey.stationary = 0
+
+        direction = -1 if first or phase == GameplayPhase.REVERSE_MIDDLE else 1
+        if survey.searching_back:
+            direction *= -1
+        if survey.returning and survey.best is not None:
+            if phase == GameplayPhase.LAST and any(
+                survey.same_station(survey.best, p) for p, _ in survey.completed_rows
+            ):
+                context.gameplay_phase = GameplayPhase.REVERSE_MIDDLE
+                survey.next_station()
+                self._clear_timed_target()
+                return State.FIND_RED_ICONS
+            expected = (survey.best[0] + ox, survey.best[1] + oy)
+            target = flow.station_at_projection(rows, expected)
+            if target is None:
+                aligned = [t for t, row in rows.items() if abs(row - oy - survey.best_row) <= 6
+                           and abs(t.center[0] - expected[0]) < ROW_DEDUPE_DISTANCE]
+                if len(aligned) == 1:
+                    target = aligned[0]
+            if target is not None:
+                expected = target.center
+            direction = self._last_reframe_direction(expected)
+            if direction == 0 and target is not None:
+                return self._select_station(fresh, target)
+            if direction == 0:
+                raise _StationSearchSpent("Surveyed station missing at projected position")
+            if survey.stationary >= 2:
+                raise _StationSearchSpent("Surveyed station remains outside safe tap area")
+        count = survey.stationary
+        moved = self._strategy_scroll(direction, fresh, shorter=survey.returning)
+        landing = self._station_landing
+        if moved is None or landing is None:
+            return State.FIND_RED_ICONS
+        shift = landing.shift
+        if shift is None or shift[1] * direction > 0:
+            raise _StationSearchSpent("Station pan has no verified directional overlap")
+        survey.advanced = abs(shift[1]) >= ROW_DEDUPE_DISTANCE
+        survey.stationary = count + 1 if shift == (0, 0) else 0
+        return State.UPGRADE_STATS
+
     def _strategy_locate(self, frame: np.ndarray) -> State:
         ready_frame = self._dismiss_station_panel(frame)
         if ready_frame is None:
@@ -2130,6 +2390,8 @@ class _HandlersMixin:
         context = self.context
         # A confirmed unaffordable panel gets its economy pass before trying the same arrow.
         self._station_tap = self._locked_last_tap = None
+        if self._timed_order():
+            return self._timed_station_search(ready_frame)
         if context.cash_detour == CashDetour.DUE:
             self._try_cash_detour(ready_frame)
             return State.FIND_RED_ICONS

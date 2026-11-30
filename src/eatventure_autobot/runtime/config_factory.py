@@ -26,7 +26,9 @@ def build_paths_config(project_root: Path) -> PathsConfig:
 def build_default_config(project_root: Path) -> BotConfig:
     config = BotConfig(
         paths=build_paths_config(project_root),
-        strategy=StrategyConfig(order_mode=os.getenv("EATVENTURE_STATION_ORDER", "strict")),
+        strategy=StrategyConfig(
+            order_mode=os.getenv("EATVENTURE_STATION_ORDER", StrategyConfig().order_mode),
+        ),
         measurement=MeasurementConfig(
             loadout=os.getenv("EATVENTURE_LOADOUT", "").strip() or "unknown",
             detailed=os.getenv("EATVENTURE_DETAILED") == "1",

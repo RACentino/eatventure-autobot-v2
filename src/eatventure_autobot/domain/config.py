@@ -568,7 +568,9 @@ class StrategyConfig:
     # Two camera samples must span the 123 ms observed frame gap. At the earlier minimum
     # of 16 ms work per sample, 46 ms is the smallest whole-ms wait with 2 * (46 + 16) > 123.
     target_observation_interval: float = 0.046
-    order_mode: str = "strict"
+    order_mode: str = "timed"
+    # Active seconds from the first verified FIRST panel, including time waiting for cash.
+    first_station_max_timeout_seconds: float = 120.0
 
 
 @dataclass(frozen=True, slots=True)
