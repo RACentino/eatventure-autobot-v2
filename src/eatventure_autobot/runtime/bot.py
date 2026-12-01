@@ -43,6 +43,10 @@ from eatventure_autobot.state.context import FlowContext
 logger = logging.getLogger(__name__)
 # The calibrated panel touch area extends beyond its visible/template bounds.
 _IDLE_PANEL_PADDING_PX = 30
+# Background device check (GameRecoveryConfig.background_device_poll): the old inline cadence, and
+# how old its result may be before _device_available runs the adb calls itself again.
+_DEVICE_POLL_SECONDS = 1.0
+_DEVICE_SNAPSHOT_MAX_AGE = 2.5
 
 
 # Names the state flow in effect. Bump it when the flow changes without a config change: the
@@ -58,7 +62,9 @@ FLOW_REVISION = (
     "consistent-last-two-views-v1; economy-footer-preemption-v1; "
     "open-upgrade-handoff-v1; repeat-hold-observation-v1; shared-renovation-frame-v1; "
     "step-local-asset-frame-v1; bounded-panel-preprocessing-v1; completed-drag-sweep-v1; "
-    "timed-station-route-v1; settled-station-panel-v1"
+    "timed-station-route-v1; settled-station-panel-v1; background-device-poll-v1; "
+    "no-empty-box-rescan-v1; verify-reuses-unlock-read-v1; stats-burst-probe-v1; "
+    "viewport-reset-reasons-v1"
 )
 
 
@@ -91,6 +97,11 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         self.pause_reason: PauseReason | None = PauseReason.MANUAL
         self._manual_stop_requested = threading.Event()
         self._device_check_at = 0.0
+        # Latest (connected, game foreground, monotonic time) from the background device poll; the
+        # thread writes only this tuple, every reaction to it stays on the bot thread.
+        self._device_snapshot: tuple[bool, bool | None, float] | None = None
+        self._device_poller: threading.Thread | None = None
+        self._device_poller_closed = threading.Event()
         self._game_recovery_pending = False
         self._phone_game_foreground: bool | None = None
         self._strategy_health_thumb: np.ndarray | None = None
@@ -308,12 +319,13 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
             if self._manual_stop_requested.is_set() or self._stop_requested.is_set():
                 return False
             self._running.set()
+            self._start_device_poller()
             self.pause_reason = None
             if report:
                 self.context.reset_restaurant()
                 self._strategy_top_frame = self._strategy_target_frame = None
             else:
-                self.context.invalidate_viewport()
+                self.context.invalidate_viewport("resume")
             self.context.strategy_waiting_liveness = False
             self.context.reset_station_scrolls()
             self._strategy_health_thumb = None
@@ -345,7 +357,7 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
             self._input.release_left_button()
             self.state = State.FIND_RED_ICONS
             self.context.reset_run()
-            self.context.invalidate_viewport()
+            self.context.invalidate_viewport("stop")
             self.context.transition_pending = False
             if self._progress is not None:
                 reason = self.pause_reason or PauseReason.ERROR
@@ -361,6 +373,7 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
             self._notifier.notify_bot_stopped()
 
     def close(self) -> None:
+        self._device_poller_closed.set()
         with ExitStack() as cleanup:
             if self._launcher is not None:
                 cleanup.callback(self._launcher.close)
@@ -520,11 +533,20 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         now = self._clock()
         if not force and now < self._device_check_at:
             return self.pause_reason != PauseReason.DISCONNECTED
-        self._device_check_at = now + 1.0
-        if self._launcher.connected():
-            self._phone_game_foreground = (
-                self._launcher.game_foreground() if self._launcher.package is not None else None
-            )
+        self._device_check_at = now + _DEVICE_POLL_SECONDS
+        snapshot = self._device_snapshot
+        # Only a running bot reads the background result: stopped paths (the relaunch recovery
+        # window, resume) keep the old inline check, so nothing acts on a pre-stop reading.
+        if (not force and snapshot is not None and self.running
+                and self._config.game_recovery.background_device_poll
+                and time.monotonic() - snapshot[2] <= _DEVICE_SNAPSHOT_MAX_AGE):
+            connected, foreground = snapshot[0], snapshot[1]
+        else:
+            connected = self._launcher.connected()
+            foreground = (self._launcher.game_foreground()
+                          if connected and self._launcher.package is not None else None)
+        if connected:
+            self._phone_game_foreground = foreground
             if self.running and self._phone_game_foreground is False:
                 logger.warning("Selected game left Android foreground; releasing input")
                 if self._config.game_recovery.enabled:
@@ -536,6 +558,32 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
             return True
         self._disconnect()
         return False
+
+    def _start_device_poller(self) -> None:
+        if (self._launcher is None or not self._config.game_recovery.background_device_poll
+                or (self._device_poller is not None and self._device_poller.is_alive())):
+            return
+        self._device_poller = threading.Thread(
+            target=self._poll_device, name="device-poll", daemon=True,
+        )
+        self._device_poller.start()
+
+    def _poll_device(self) -> None:
+        """The adb half of _device_available, off the bot thread (~70-106 ms per second measured
+        there): it only stores a snapshot. Idles while the bot is stopped; ends on close()."""
+        launcher = self._launcher
+        if launcher is None:
+            return
+        while not self._device_poller_closed.is_set():
+            if self._running.is_set():
+                try:
+                    connected = launcher.connected()
+                    foreground = (launcher.game_foreground()
+                                  if connected and launcher.package is not None else None)
+                    self._device_snapshot = (connected, foreground, time.monotonic())
+                except Exception:
+                    logger.debug("Background device poll failed", exc_info=True)
+            self._device_poller_closed.wait(_DEVICE_POLL_SECONDS)
 
     def _sleep(self, duration: float) -> bool:
         if duration <= 0:

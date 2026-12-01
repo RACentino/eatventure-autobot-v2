@@ -228,7 +228,7 @@ class _RecoveryMixin:
             return
         logger.warning("Resetting search flow (%s)", self._watchdog.last_reset_reason)
         self.context.reset_search_cycle()
-        self.context.invalidate_viewport()
+        self.context.invalidate_viewport("watchdog")
         self.state = State.FIND_RED_ICONS
         self.context.state_attempt = 1
 
@@ -288,7 +288,7 @@ class _RecoveryMixin:
         if not self._device_available(force=True) or self._stop_requested.is_set():
             return State.FIND_RED_ICONS
         self._input.release_left_button()
-        context.invalidate_viewport()
+        context.invalidate_viewport("relaunch")
         if self._progress is not None:
             self._progress.checkpoint("recovery")
         progress = (context.holds_completed, context.boxes_opened_total)

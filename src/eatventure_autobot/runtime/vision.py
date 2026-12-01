@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import groupby
+from typing import Any
 
 import cv2
 import numpy as np
@@ -231,6 +232,9 @@ class GameVision:
             np.ndarray, tuple[tuple[int, ...], BoundingBox | None, StrategyConfig],
             BoundingBox | None, str | None,
         ] | None = None
+        # station_pan's SIFT features for its last two distinct (image, mask) inputs, newest first:
+        # one side is usually a fixed reference frame compared against every new capture.
+        self._sift_cache: list[tuple[np.ndarray, np.ndarray, Any]] = []
 
     # --- template lifecycle -------------------------------------------------------------
 
@@ -472,7 +476,20 @@ class GameVision:
         height, width = frame.shape[:2]
         blurred = cv2.GaussianBlur(pixels, (3, 3), 0)
         # A visible masked header can fit while its transparent template border overhangs.
-        for padding in (0, width):
+        # The overhang pass only needs a border that no candidate window can reach past: one
+        # template plus however far the candidate-center box already sticks out of `pixels`.
+        # Same zero border, same windows, same scores as padding by the frame width (360), on a
+        # far smaller image (~85 ms -> a few ms per frame with no panel).
+        sizes = [self._panel_template_sizes.get(name) for name in names]
+        overhang = width
+        if all(size is not None for size in sizes):
+            span = max(max(size) for size in sizes if size is not None) + 1
+            box = BoundingBox(0, 0, width, height) if centers is None else centers
+            pixels_height, pixels_width = pixels.shape[:2]
+            overhang = span + max(0, crop_x - box.x_min, crop_y - box.y_min,
+                                  box.x_max - (crop_x + pixels_width),
+                                  box.y_max - (crop_y + pixels_height))
+        for padding in (0, overhang):
             image = (blurred if not padding else cv2.copyMakeBorder(
                 blurred, padding, padding, padding, padding, cv2.BORDER_CONSTANT
             ))
@@ -691,7 +708,7 @@ class GameVision:
                  max(0, zone.x_min):zone.x_max + 1] = 0
         detector = cv2.SIFT.create(nfeatures=600)
         (keys_a, desc_a), (keys_b, desc_b) = [
-            detector.detectAndCompute(image, mask) for image in world
+            self._sift_features(detector, image, mask) for image in world
         ]
         if desc_a is None or desc_b is None:
             return None
@@ -715,6 +732,18 @@ class GameVision:
         dx, dy = np.median(shifts[support], axis=0)
         # Require enough common world to distinguish consecutive rows after a gesture.
         return (round(float(dx)), round(float(dy))) if abs(dy) <= height / 2 else None
+
+    def _sift_features(self, detector: Any, image: np.ndarray, mask: np.ndarray) -> Any:
+        """detectAndCompute, reusing the result for an identical image and mask (SIFT output is a
+        function of its input). ~65-150 ms per frame, so the repeated reference side is free."""
+        for index, (cached_image, cached_mask, features) in enumerate(self._sift_cache):
+            if (cached_image.shape == image.shape and np.array_equal(cached_image, image)
+                    and np.array_equal(cached_mask, mask)):
+                self._sift_cache.insert(0, self._sift_cache.pop(index))
+                return features
+        features = detector.detectAndCompute(image, mask)
+        self._sift_cache = [(image, mask, features), *self._sift_cache[:1]]
+        return features
 
     def station_view_still(self, before: np.ndarray, after: np.ndarray) -> bool:
         height = min(before.shape[0], after.shape[0])

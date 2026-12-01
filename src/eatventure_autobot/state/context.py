@@ -178,6 +178,10 @@ class FlowContext:
     recovery_taps: int = 0  # X's tapped inside the recovery window (also counted in close_clicks)
     close_positions: dict[Point, int] = field(default_factory=dict)  # taps per X position
 
+    # Why the camera reference was dropped (diagnostics only): reason -> count, in the metrics
+    # line as viewport_resets=. Each reset costs a new localization (scroll gestures).
+    viewport_resets: dict[str, int] = field(default_factory=dict)
+
     oscillation_cycle_index: int = 1
     oscillation_leg_direction: int = 1
     oscillation_leg_progress: int = 0
@@ -208,7 +212,8 @@ class FlowContext:
         self.survey.panel_wait_pose = None
         self.survey.cash_unlock_sent = False
 
-    def invalidate_viewport(self) -> None:
+    def invalidate_viewport(self, reason: str = "other") -> None:
+        self.viewport_resets[reason] = self.viewport_resets.get(reason, 0) + 1
         self.viewport += 1
         self.clear_station_target()
         self.survey.camera_y = None
@@ -226,7 +231,7 @@ class FlowContext:
         self.strategy_unknown_panels = 0
         self.reset_station_scrolls()
         self.strategy_reanchored = False
-        self.invalidate_viewport()
+        self.invalidate_viewport("restaurant")
 
     def reset_station_scrolls(self) -> None:
         self.strategy_scrolls = 0

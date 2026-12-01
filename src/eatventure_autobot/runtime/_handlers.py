@@ -6,9 +6,10 @@ import time
 from collections import deque
 from collections.abc import Callable
 from copy import copy
-from threading import Event
+from threading import Event, Thread
 from typing import TYPE_CHECKING
 
+import cv2
 import numpy as np
 
 from eatventure_autobot.domain.config import BotConfig
@@ -34,6 +35,9 @@ _VIEWPORT_MAX_PANEL_DISMISSALS = 2
 _VIEWPORT_FRESH_ENTRY_PROBES = 3
 _VIEWPORT_SAME_PANEL_IOU = 0.5
 _MIN_STATION_TARGET_Y = 300
+# Stats burst probe (StatsUpgradeConfig.burst_probe): half-size in px of the patch sampled at
+# stats_upgrade_pos.
+_BURST_PATCH_HALF = (20, 10)
 
 
 class _ViewportError(ObservationError):
@@ -310,7 +314,7 @@ class _HandlersMixin:
             height = min(reference.shape[0], frame.shape[0]) if reference is not None else 0
             if (reference is None or not self._input.is_target_foreground()
                     or self._vision.viewport_still(reference[:height], frame[:height]) is not True):
-                context.invalidate_viewport()
+                context.invalidate_viewport("pre_tap_check")
                 return State.FIND_RED_ICONS
             clicked = self._station_click(target.center)
             context.station_tapped = clicked
@@ -552,10 +556,10 @@ class _HandlersMixin:
             # The card header can match one frame before its pointer finishes opening.
             shift = self._vision.station_pan(reference, frame)
             if shift is not None and max(map(abs, shift)) > _POPUP_STILL_PX:
-                context.invalidate_viewport()
+                context.invalidate_viewport("panel_pan")
             return StationPanelRead()
         if not self._vision.station_view_still(reference, frame):
-            context.invalidate_viewport()
+            context.invalidate_viewport("panel_view_moved")
             return StationPanelRead()
         return self._vision.read_station_panel(frame)
 
@@ -598,7 +602,7 @@ class _HandlersMixin:
         context.strategy_unknown_panels += 1
         if context.strategy_unknown_panels == 1:
             action = "reacquiring camera"
-            context.invalidate_viewport()
+            context.invalidate_viewport("panel_failed")
         else:
             action = "waiting for station evidence"
             survey.panel_wait_pose = (anchor, survey.selected[1] - anchor[1]
@@ -636,7 +640,9 @@ class _HandlersMixin:
             return None
 
         if self._config.strategy.enabled:
-            previous: Point | None = None
+            # The CHECK_UNLOCK read that queued this hold can count as the first agreeing read.
+            previous: Point | None = (self.context.upgrade_station_pos
+                                      if station.verify_reuses_unlock_read else None)
             attempts = max(2, station.verify_search_attempts)
             relaxed = self._config.thresholds.upgrade_station - station.threshold_relaxation
             for attempt in range(attempts):
@@ -796,20 +802,60 @@ class _HandlersMixin:
             # already open and covers that banner, so the protection is a false positive for
             # this one call — bypass it rather than shrinking the zones or moving this
             # confirmed-correct click target.
-            if self._input.spam_click_at(
-                *targets.stats_upgrade_pos,
-                self._config.stats_upgrade.click_duration,
-                self._config.stats_upgrade.click_delay,
-                down_duration=self._config.stats_upgrade.mouse_down_duration,
-                up_duration=self._config.stats_upgrade.mouse_up_duration,
-                check_forbidden=False,
-            ):
+            if self._spam_stats_upgrade():
                 self._click_idle()
             else:
                 logger.warning("Stats upgrade spam-click failed at %s", targets.stats_upgrade_pos)
         return flow.decide_upgrade_stats(
             self.context, flow.StatsIconObservation(False, True, from_find)
         )
+
+    def _spam_stats_upgrade(self) -> bool:
+        """The pinned stats burst. With burst_probe on, a helper thread logs the button patch's mean
+        HSV saturation/value (numbers only) every burst_probe_interval, plus once after the last
+        tap: when the button stops being affordable is what an early stop would act on.
+        ponytail: log-only; the early stop itself waits for a run's numbers."""
+        stats = self._config.stats_upgrade
+        x, y = self._config.click_targets.stats_upgrade_pos
+        samples: list[tuple[int, int, int]] = []
+        done = Event()
+        probe: Thread | None = None
+        if stats.burst_probe and stats.burst_probe_interval > 0:
+            started = time.monotonic()
+            half_x, half_y = _BURST_PATCH_HALF
+
+            def sample() -> None:
+                try:
+                    finished = False
+                    while True:
+                        frame = self._vision.capture(max_y=y + half_y + 1)
+                        patch = frame[max(0, y - half_y):y + half_y + 1,
+                                      max(0, x - half_x):x + half_x + 1]
+                        hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+                        samples.append((round(1000 * (time.monotonic() - started)),
+                                        round(float(hsv[..., 1].mean())),
+                                        round(float(hsv[..., 2].mean()))))
+                        if finished:
+                            return
+                        finished = done.wait(stats.burst_probe_interval)
+                except Exception:
+                    logger.debug("Stats burst probe stopped", exc_info=True)
+
+            probe = Thread(target=sample, name="stats-burst-probe", daemon=True)
+            probe.start()
+        try:
+            return self._input.spam_click_at(
+                x, y, stats.click_duration, stats.click_delay,
+                down_duration=stats.mouse_down_duration,
+                up_duration=stats.mouse_up_duration,
+                check_forbidden=False,
+            )
+        finally:
+            done.set()
+            if probe is not None:
+                probe.join()
+                logger.info("Stats burst probe at (%d, %d) ms:S/V %s", x, y,
+                            " ".join(f"{ms}:{sat}/{val}" for ms, sat, val in samples) or "-")
 
     def _wait_for_stats_panel(self) -> bool:
         deadline = self._clock() + self._config.stats_upgrade.panel_ready_timeout
@@ -844,8 +890,8 @@ class _HandlersMixin:
 
         # These crates come from purchases already made. Station spending is gated earlier.
         boxes = [] if new_level else self._vision.find_boxes(frame)
-        if not new_level and not boxes and self._scrcpy_recovery(
-            self._config.scrcpy_recovery.box_delay
+        if not new_level and not boxes and self._config.scrcpy_recovery.box_rescan and (
+            self._scrcpy_recovery(self._config.scrcpy_recovery.box_delay)
         ):
             frame = self._vision.capture(max_y=box_search_y)
             new_level = self._vision.find_new_level_button(frame).found
@@ -974,7 +1020,7 @@ class _HandlersMixin:
         )
         moved = self._input.drag(start_x, start_y, start_x, target_y, duration=scroll.duration)
         if moved:
-            self.context.invalidate_viewport()
+            self.context.invalidate_viewport("legacy_scroll")
             self.context.advance_oscillation(scroll.increment_step, scroll.max_cycles)
             moved = self._sleep(scroll.post_scroll_settle) and self._sleep(scroll.interval_pause)
         next_state = flow.decide_scroll(self.context, moved)
@@ -993,7 +1039,7 @@ class _HandlersMixin:
         # Dragging from start_y to start_y - distance scrolls the CONTENT DOWN (finger moves up).
         target_y = start_y - level.verification_scroll_distance
         # A rejected drag can still have moved the camera before input was interrupted.
-        self.context.invalidate_viewport()
+        self.context.invalidate_viewport("nl_verify_scroll")
         if not self._input.drag(
             start_x, start_y, start_x, target_y, duration=level.verification_scroll_duration
         ):
@@ -1241,7 +1287,7 @@ class _HandlersMixin:
             camera_y = None
         drag_dy = -direction * round(scroll.pixel_step * scroll.distance_ratio)
         stationary = self.context.strategy_stationary_count
-        self.context.invalidate_viewport()
+        self.context.invalidate_viewport("scroll_gesture")
         self._strategy_target_frame = None
         moved = self._input.drag(x, y, x, y + drag_dy, duration=scroll.duration)
         if not moved:
@@ -1351,7 +1397,7 @@ class _HandlersMixin:
             ):
                 raise
             context.strategy_waiting_liveness = True
-            context.invalidate_viewport()
+            context.invalidate_viewport("liveness_wait")
             if self._progress is not None:
                 self._progress.checkpoint("recovery")
             logger.warning("%s; suspending input while checking screen liveness", exc)
@@ -1503,7 +1549,7 @@ class _HandlersMixin:
                 self.context.clear_station_target()
                 return interrupted
             if self._vision.viewport_still(frame, fresh) is not True:
-                self.context.invalidate_viewport()
+                self.context.invalidate_viewport("observe_moved")
                 return None
             current = detect(fresh)
             confirmed = flow.confirmed_station_targets(previous, current)
@@ -1551,7 +1597,7 @@ class _HandlersMixin:
                 context.clear_station_target()
                 return interrupted
             if reference is not None and not self._vision.station_view_still(reference, frame):
-                context.invalidate_viewport()
+                context.invalidate_viewport("opportunity_moved")
                 return State.FIND_RED_ICONS
         if survey:
             candidates = self._strategy_targets(frame)
@@ -1666,7 +1712,7 @@ class _HandlersMixin:
         if (direction < 0 and context.survey.camera_y is None
                 and context.strategy_stationary_count >= _VIEWPORT_REQUIRED_STILL_SAMPLES):
             if (interrupted := self._station_screen_interrupt(frame)) is not None:
-                context.invalidate_viewport()
+                context.invalidate_viewport("top_interrupt")
                 return interrupted
             self._seek_station_edge()
             self._remember_station_top(frame)
@@ -1680,7 +1726,7 @@ class _HandlersMixin:
         if self._strategy_top_frame is not None and not self._vision.station_view_still(
             self._strategy_top_frame, frame,
         ):
-            self.context.invalidate_viewport()
+            self.context.invalidate_viewport("top_mismatch")
             raise _ViewportError("Cannot reacquire the original restaurant top")
         self._strategy_top_frame = frame.copy()
 
@@ -1697,7 +1743,7 @@ class _HandlersMixin:
         reference = self._strategy_target_frame
         if (survey.camera_y is not None and reference is not None
                 and not self._vision.station_view_still(reference, ready)):
-            context.invalidate_viewport()
+            context.invalidate_viewport("locate_moved")
         if survey.camera_y is None:
             seek = self._seek_station_edge()
             if seek is not None:
@@ -1719,7 +1765,7 @@ class _HandlersMixin:
                     and not survey.reverse_refresh_used):
                 survey.reverse_refresh_used = True
                 survey.bottom_verified = False
-                context.invalidate_viewport()
+                context.invalidate_viewport("reverse_refresh")
                 context.reset_station_scrolls()
                 return State.FIND_RED_ICONS
             context.stats_from_find = True

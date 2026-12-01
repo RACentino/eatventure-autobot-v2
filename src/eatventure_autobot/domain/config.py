@@ -81,6 +81,11 @@ class ScrcpyRecoveryConfig:
     # scans, and the last scan can overrun the deadline, so a 0.27 s plain sleep is faster.
     popup_probe_interval: float = 0.0
     popup_early_exit: bool = True
+    # The second capture + full scan after an empty OPEN_BOXES pass (v1's scrcpy-recovery look).
+    # False (owner ruling 2026-12-01): crates persist, so the next pass sees what this one missed;
+    # the rescan cost a capture plus new-level, footer, station and box scans on every empty pass.
+    # True restores the rescan (with box_delay before it).
+    box_rescan: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +244,11 @@ class UpgradeStationConfig:
     # Operator anchor: exactly 15.0 s, the longest one hold may press. It is one handler call, not
     # a repeated state, so the stall watchdog never counts it.
     click_hold_max_duration: float = 15.0
+    # Strategy mode: the pre-hold verify needs two consecutive reads at the same spot. True counts
+    # the CHECK_UNLOCK read that queued the hold (context.upgrade_station_pos) as the first, so one
+    # fresh matching read suffices: still two distinct frames, one read + one observation interval
+    # fewer per hold. False = two fresh reads, as before.
+    verify_reuses_unlock_read: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,6 +360,13 @@ class StatsUpgradeConfig:
     # 2 x the measured max: only a panel that never opens waits it out, and a short deadline would
     # skip a whole burst.
     panel_ready_timeout: float = 0.5
+    # Log-only (Phase-1 measurement for an early burst stop): while the burst runs, a helper thread
+    # samples the mean HSV saturation/value of a small patch at stats_upgrade_pos every
+    # burst_probe_interval s and logs one "Stats burst probe" line per burst (numbers only). Each
+    # sample grabs only the rows down to the button (~half a frame) and can delay one tap by
+    # that grab, because taps check the window through the same capture lock. False = off.
+    burst_probe: bool = True
+    burst_probe_interval: float = 0.25
 
 
 @dataclass(frozen=True, slots=True)
@@ -499,6 +516,11 @@ class GameRecoveryConfig:
     # `adb devices` check reads as a disconnect and needs a manual restart. Only a failing call
     # waits this long: 10.0 (7.5 x the slowest adb call). UNMEASURED part: scrcpy cold start.
     command_timeout: float = 10.0
+    # The 1 Hz device check (adb devices + dumpsys window displays, ~70-106 ms measured) runs on a
+    # background thread while the bot runs; the step reads its latest result instead of blocking.
+    # Reactions (disconnect, relaunch, stop) stay on the bot thread. A result older than 2.5 s, or a
+    # forced check, still runs the adb calls synchronously. False = the old blocking check.
+    background_device_poll: bool = True
 
 
 @dataclass(frozen=True, slots=True)

@@ -4,6 +4,7 @@ import re
 import subprocess
 import threading
 
+import cv2
 import numpy as np
 
 from eatventure_autobot.capture._pywinctl_base import PyWinCtlWindowCapture
@@ -131,8 +132,9 @@ class LinuxWindowCapture(PyWinCtlWindowCapture):
                 image = np.frombuffer(raw.data, dtype=np.uint8).reshape(height, bounds.width, 4)
             except Exception as exc:
                 raise CaptureError(f"Window capture failed: {exc}") from exc
-            bgr = image[:, :, :3]
-            return bgr if bgr.flags.c_contiguous else np.ascontiguousarray(bgr)
+            # Same bytes as np.ascontiguousarray(image[:, :, :3]) (a strided copy, ~4 ms per
+            # 780x360 frame); cvtColor drops the X pad byte in ~0.1 ms.
+            return cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
 
     def close(self) -> None:
         with self._lock:
