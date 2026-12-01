@@ -455,23 +455,11 @@ def confirm_restaurant(context: FlowContext, start_visible: bool) -> bool:
 
 
 def confirmed_station_targets(
-    views: list[list[MatchCandidate]], tolerance: float,
+    previous: list[MatchCandidate], current: list[MatchCandidate],
 ) -> list[MatchCandidate]:
-    """Keep stations seen in multiple frames, preferring the newest coordinates."""
-    targets: list[MatchCandidate] = []
-    for index in reversed(range(len(views))):
-        for candidate in views[index]:
-            confirmed = any(
-                other_index != index and any(
-                    math.dist(candidate.center, other.center) < tolerance for other in other_view
-                )
-                for other_index, other_view in enumerate(views)
-            )
-            if confirmed and not any(
-                math.dist(candidate.center, target.center) < tolerance for target in targets
-            ):
-                targets.append(candidate)
-    return targets
+    """Only the newest capture supplies coordinates. Confidence can change on a still board."""
+    return [target for target in current
+            if any(math.dist(old.center, target.center) <= 2 for old in previous)]
 
 
 def station_order(points: Iterable[Point]) -> list[Point]:

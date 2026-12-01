@@ -52,6 +52,7 @@ class StationSurvey:
     open_layouts: tuple[StationLayout, ...] = ()
     first_override: Point | None = None
     last_override: Point | None = None
+    income_wait: Point | None = None  # Give a cash-locked station one stats and crate pass.
 
 
 @dataclass

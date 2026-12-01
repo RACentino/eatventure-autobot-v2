@@ -775,6 +775,30 @@ class GameVision:
         return int(min(frame.shape[0], self._config.red_icon_zones.new_level_zone.y_min,
                        self._config.red_icon_zones.upgrade_zone.y_min))
 
+    def station_arrows(self, frame: np.ndarray) -> list[MatchCandidate]:
+        """Verify world-arrow shapes locally with the currently selected template set."""
+        bottom = self._world_bottom(frame)
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        dx, dy = self._config.red_icon.offset
+        targets: list[MatchCandidate] = []
+        for shape in self._positional_arrows(hsv, bottom):
+            box = shape.bounding_box
+            # Some templates contain only the stem or one wing of the glyph.
+            pad = _POSITIONAL_ARROW_SIZE[0] // 2
+            region = BoundingBox(box.x_min - dx - pad, box.y_min - dy - pad,
+                                 box.x_max - dx + pad, box.y_max - dy + pad)
+            icons = self.find_red_icons(frame, search_region=region)
+            for icon in icons:
+                target = _shifted(icon, dx, dy)
+                x, y = target.center
+                if (box.x_min <= x < box.x_max and box.y_min <= y < box.y_max
+                        and _WORLD_SEARCH_TOP <= y < bottom and 0 <= x < frame.shape[1]
+                        and not any(math.dist(target.center, other.center) <
+                                    self._config.red_icon.fast_min_distance for other in targets)):
+                    targets.append(target)
+                    break
+        return targets
+
     def _positional_arrows(
         self, hsv: np.ndarray, bottom: int, row_tops: tuple[int, ...] = (),
     ) -> list[MatchCandidate]:

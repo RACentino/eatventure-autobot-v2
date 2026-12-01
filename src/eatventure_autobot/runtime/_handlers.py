@@ -297,7 +297,7 @@ class _HandlersMixin:
     def _handle_click_red_icon(self) -> State:
         target = flow.current_red_icon_target(self.context)
         if target is None:
-            return State.OPEN_BOXES
+            return State.FIND_RED_ICONS if self._config.strategy.enabled else State.OPEN_BOXES
         if self._config.strategy.enabled:
             context = self.context
             if (self._defer_first_if_due() or context.target_viewport != context.viewport
@@ -305,8 +305,12 @@ class _HandlersMixin:
                 return State.FIND_RED_ICONS
             frame = self._vision.capture()
             reference = self._strategy_target_frame
-            if (reference is None or self._vision.station_panel_bounds(frame) is not None
-                    or self._vision.viewport_still(reference, frame) is not True):
+            if (interrupted := self._station_screen_interrupt(frame)) is not None:
+                context.clear_station_target()
+                return interrupted
+            height = min(reference.shape[0], frame.shape[0]) if reference is not None else 0
+            if (reference is None or not self._input.is_target_foreground()
+                    or self._vision.viewport_still(reference[:height], frame[:height]) is not True):
                 context.invalidate_viewport()
                 return State.FIND_RED_ICONS
             clicked = self._station_click(target.center)
@@ -344,6 +348,7 @@ class _HandlersMixin:
             if context.strategy_anchor is None:
                 return State.FIND_RED_ICONS
             if read.state == StationPanel.LOCKED:
+                context.survey.income_wait = context.survey.selected
                 context.stats_from_find = True
                 return State.UPGRADE_STATS
             if read.upgrade is not None and self._is_clickable(read.upgrade.center):
@@ -700,6 +705,8 @@ class _HandlersMixin:
         if (renovation := self._candidate_renovation_footer(frame)) is not None:
             return renovation
 
+        if (station := self._station_opportunity(frame, captured_at=self._asset_captured_at)):
+            return station
         stats_seen = self._vision.stats_icon_seen(frame)
         if not stats_seen:
             return flow.decide_upgrade_stats(
@@ -708,6 +715,8 @@ class _HandlersMixin:
 
         targets = self._config.click_targets
         button_clicked = self._input.click(*targets.stats_upgrade_button_pos)
+        if button_clicked and self._config.strategy.enabled:
+            self.context.clear_station_target()
         if (button_clicked and self._sleep(self._config.flow_timing.state_delay)
                 and self._wait_for_stats_panel()):
             # stats_upgrade_pos (290, 310) sits inside the 2-/3-event forbidden zones
@@ -759,6 +768,8 @@ class _HandlersMixin:
             logger.info("New level found while opening boxes")
         elif (renovation := self._candidate_renovation_footer(frame)) is not None:
             return renovation
+        elif (station := self._station_opportunity(frame, captured_at=self._asset_captured_at)):
+            return station
 
         # These crates come from purchases already made. Station spending is gated earlier.
         boxes = [] if new_level else self._vision.find_boxes(frame)
@@ -770,6 +781,8 @@ class _HandlersMixin:
             if not new_level:
                 if (renovation := self._candidate_renovation_footer(frame)) is not None:
                     return renovation
+                if (station := self._station_opportunity(frame)) is not None:
+                    return station
                 boxes = self._vision.find_boxes(frame)
         if new_level:
             return flow.decide_open_boxes(
@@ -856,6 +869,8 @@ class _HandlersMixin:
                 frame = self._vision.capture(max_y=box_search_y)
                 if (renovation := self._candidate_renovation_footer(frame)) is not None:
                     return opened, renovation
+                if (station := self._station_opportunity(frame)) is not None:
+                    return opened, station
                 fresh = self._vision.find_boxes(frame)
                 refreshed = next((item for item in fresh
                                   if item.bounding_box.iou(box.bounding_box) > 0.2
@@ -1119,12 +1134,13 @@ class _HandlersMixin:
         self._sleep(self._config.level_transition.unlock_search_interval)
         return State.CONFIRM_RESTAURANT
 
-    def _strategy_scroll(self, direction: int) -> bool | None:
-        """Only an unchanged full-size drag can prove an edge. None cancels an attempt."""
+    def _strategy_scroll(
+        self, direction: int, before: np.ndarray,
+    ) -> tuple[bool, np.ndarray, np.ndarray, list[MatchCandidate]] | None:
+        """Return the still landing pair. Only an unchanged full-size drag can prove an edge."""
         if self.context.strategy_scroll_attempts >= self._config.strategy.viewport_limit:
             raise _ViewportError("Station viewport search limit reached; recalibrate localization")
         self.context.strategy_scroll_attempts += 1
-        before = copy(self._vision.capture())
         scroll = self._config.scroll
         x, y = self._config.click_targets.scroll_start_pos
         survey = self.context.survey
@@ -1148,46 +1164,70 @@ class _HandlersMixin:
         logger.info("Station scroll %s (mouse drag %s): %s/%s gestures",
                     "down" if direction > 0 else "up", "up" if direction > 0 else "down",
                     self.context.strategy_scroll_attempts, self._config.strategy.viewport_limit)
-        if not self._sleep(scroll.post_scroll_settle):
-            return None
         interval = self._config.strategy.target_observation_interval
-        # Use the mandatory pause to separate the first pair of camera observations.
-        settled = copy(self._vision.capture()) if scroll.interval_pause >= interval else None
-        if not self._sleep(scroll.interval_pause):
-            return None
+        # A frozen mirror can repeat the pre-drag view before the gesture becomes visible.
+        edge_delay = (scroll.post_scroll_settle + scroll.interval_pause
+                      + interval * (1 if scroll.interval_pause >= interval else 2))
+        released = sampled_at = self._clock()
         previous = copy(self._vision.capture())
-        still_samples = int(settled is not None and
-                            self._vision.viewport_still(settled, previous) is True)
+        # A second unchanged upward drag can localize this very pair at the top.
+        can_localize = (camera_y is not None or
+                        (direction < 0 and stationary + 1 >= _VIEWPORT_REQUIRED_STILL_SAMPLES))
+        detect_arrows = self._station_arrows if can_localize else self._vision.station_arrows
+        arrows = detect_arrows(previous)
+        still_samples = live_samples = 0
+        previous_elapsed = 0.
+        edge_samples = 0
+        edge_start = scroll.post_scroll_settle + (
+            scroll.interval_pause if scroll.interval_pause < interval else 0.
+        )
         samples = max(
             _VIEWPORT_MAX_SETTLE_SAMPLES,
             math.ceil(_VIEWPORT_MAX_SETTLE_SAMPLES * scroll.post_scroll_settle / interval),
         )
-        for _ in range(samples):
-            if not self._sleep(interval):
+        for tick in range(1, math.ceil(edge_delay / interval) + samples + 1):
+            if not self._sleep(max(0., interval - (self._clock() - sampled_at))):
                 return None
             current = self._vision.capture()
+            sampled_at = self._clock()
             still_samples = (still_samples + 1
                              if self._vision.viewport_still(previous, current) is True else 0)
-            if still_samples >= _VIEWPORT_REQUIRED_STILL_SAMPLES:
-                # Finish the ordinary asset cycle before another camera gesture.
+            repeated = np.array_equal(previous, current)
+            live_samples = live_samples + 1 if still_samples and not repeated else 0
+            current_arrows = arrows
+            if not repeated:
+                current_arrows = detect_arrows(current)
+            confirmed = (flow.confirmed_station_targets(arrows, current_arrows)
+                         if can_localize and still_samples else [])
+            elapsed = max(tick * interval, sampled_at - released)
+            edge_samples = (edge_samples + 1
+                            if still_samples and previous_elapsed >= edge_start else 0)
+            previous_elapsed = elapsed
+            calibrated = elapsed >= edge_delay and edge_samples >= _VIEWPORT_REQUIRED_STILL_SAMPLES
+            early = bool(confirmed) and live_samples >= _VIEWPORT_REQUIRED_STILL_SAMPLES
+            if still_samples >= _VIEWPORT_REQUIRED_STILL_SAMPLES and (calibrated or early):
+                still = self._vision.viewport_still(before, current)
+                shift = (self._vision.station_pan(before, current)
+                         if still is not True and camera_y is not None else None)
+                tracked = shift is not None and direction * shift[1] < 0
+                if not calibrated and (still is not False or not tracked):
+                    previous, arrows = copy(current), current_arrows
+                    continue
                 self.context.stats_from_find = True
                 self.context.scan_boxes_after_scroll = True
-                still = self._vision.viewport_still(before, current)
                 if still is True:
                     survey.camera_y = camera_y
                     self.context.strategy_stationary_count = stationary
                     if short_drag:
                         survey.short_drags = False
                 elif camera_y is not None:
-                    shift = self._vision.station_pan(before, current)
-                    if shift is not None and direction * shift[1] < 0:
+                    if shift is not None and tracked:
                         survey.camera_y = max(0, camera_y - shift[1])
                     else:
                         survey.short_drags = True
                 self.context.strategy_seek = survey.camera_y is None
-                self._strategy_target_frame = copy(current)
-                return still is not True or short_drag
-            previous = copy(current)
+                return still is not True or short_drag, previous, current, confirmed
+            previous, arrows = copy(current), current_arrows
         raise _ViewportError("Station viewport did not settle; recalibrate scroll pauses")
 
     def _handle_strategy_find(self, frame: np.ndarray) -> State:
@@ -1244,6 +1284,12 @@ class _HandlersMixin:
                 targets.append(target)
         return targets
 
+    def _station_arrows(self, frame: np.ndarray) -> list[MatchCandidate]:
+        dx, dy = self._config.red_icon.offset
+        return [arrow for arrow in self._vision.station_arrows(frame)
+                if self._is_clickable(arrow.center)
+                and self._is_clickable((arrow.center[0] - dx, arrow.center[1] - dy))]
+
     def _dismiss_station_panel(self, frame: np.ndarray) -> np.ndarray | None:
         previous_panel: BoundingBox | None = None
         for _ in range(_VIEWPORT_MAX_PANEL_DISMISSALS):
@@ -1260,6 +1306,7 @@ class _HandlersMixin:
                         and self._input.is_target_foreground()):
                     raise ObservationError("No safe dismissal input before viewport localization")
                 return None
+            self.context.clear_station_target()
             if not self._sleep(self._config.scrcpy_recovery.action_settle_delay):
                 return None
             previous_panel = panel
@@ -1272,31 +1319,131 @@ class _HandlersMixin:
             raise _ViewportError("Station panel did not close before viewport localization")
         return frame
 
+    def _station_screen_interrupt(self, frame: np.ndarray) -> State | None:
+        if (self._vision.station_panel_bounds(frame) is not None
+                or self._vision.find_close_buttons(frame)):
+            return State.FIND_RED_ICONS
+        if self._vision.find_new_level_button(
+            frame[:self._config.capture_regions.max_search_y],
+        ).found:
+            return State.TRANSITION_LEVEL
+        return self._candidate_renovation_footer(frame)
+
     def _observe_station_targets(
-        self, frame: np.ndarray,
+        self, frame: np.ndarray, initial: list[MatchCandidate] | None = None, *,
+        arrows_only: bool = False, captured_at: float | None = None,
     ) -> tuple[np.ndarray, list[MatchCandidate]] | State | None:
         frame = frame.copy()
-        sampled_at = self._clock()
-        views = [self._strategy_targets(frame)]
-        fresh = frame
+        sampled_at = self._clock() if captured_at is None else captured_at
+        detect = self._station_arrows if arrows_only else self._strategy_targets
+        previous = detect(frame) if initial is None else initial
         for _ in range(2):
             interval = self._config.strategy.target_observation_interval
             remaining = interval - (self._clock() - sampled_at)
             if not self._sleep(max(0.0, remaining)):
                 return None
-            fresh = self._vision.capture()
+            fresh = self._vision.capture()[:frame.shape[0]]
             sampled_at = self._clock()
-            if (renovation := self._candidate_renovation_footer(fresh)) is not None:
-                return renovation
-            if self._vision.station_panel_bounds(fresh) is not None:
-                return None
+            if (interrupted := self._station_screen_interrupt(fresh)) is not None:
+                self.context.clear_station_target()
+                return interrupted
             if self._vision.viewport_still(frame, fresh) is not True:
                 self.context.invalidate_viewport()
                 return None
-            views.append(self._strategy_targets(fresh))
-            if views[-1] == views[-2]:
+            current = detect(fresh)
+            confirmed = flow.confirmed_station_targets(previous, current)
+            if len(confirmed) == len(current):
                 break
-        return fresh, flow.confirmed_station_targets(views, self._config.red_icon.fast_min_distance)
+            if (confirmed and self._station_choice_pinned()
+                    and (queued := self._queue_observed_station(fresh, confirmed))):
+                return queued
+            frame, previous = fresh.copy(), current
+        return fresh, confirmed
+
+    def _station_choice_pinned(self) -> bool:
+        context = self.context
+        if context.gameplay_phase == GameplayPhase.FIRST:
+            return context.survey.first is not None
+        return context.survey.selected is not None and context.gameplay_phase != GameplayPhase.LAST
+
+    def _station_opportunity(
+        self, frame: np.ndarray, *, survey: bool = False, previous: np.ndarray | None = None,
+        confirmed: list[MatchCandidate] | None = None, captured_at: float | None = None,
+    ) -> State | None:
+        """Queue only a visible, eligible station. Maintenance probes never initiate a drag."""
+        context = self.context
+        if (not self._config.strategy.enabled or context.survey.camera_y is None
+                or context.strategy_waiting_liveness):
+            return None
+        if captured_at is None:
+            captured_at = self._clock()
+        self._defer_first_if_due()
+        route = context.survey
+        pinned = self._station_choice_pinned()
+        candidates: list[MatchCandidate] = []
+        if not survey:
+            if (route.income_wait is not None and route.income_wait == route.selected
+                    and (pinned or self._vision.station_panel_bounds(frame) is not None)):
+                return None
+            candidates = self._station_arrows(frame)
+            if not candidates:
+                return None
+            # A newly chosen endpoint can rank behind a visible arrowless station.
+            survey = not pinned
+        reference = self._strategy_target_frame
+        if reference is None or not np.array_equal(reference, frame):
+            if (interrupted := self._station_screen_interrupt(frame)) is not None:
+                context.clear_station_target()
+                return interrupted
+            if reference is not None and not self._vision.station_view_still(reference, frame):
+                context.invalidate_viewport()
+                return State.FIND_RED_ICONS
+        if survey:
+            candidates = self._strategy_targets(frame)
+            if not candidates:
+                self._strategy_target_frame = frame.copy()
+                return None
+        if previous is not None:
+            matches = (candidates if np.array_equal(previous, frame)
+                       else flow.confirmed_station_targets(confirmed or [], candidates))
+            if len(matches) < len(candidates):
+                if (pinned and confirmed
+                        and (queued := self._queue_observed_station(frame, confirmed)) is not None):
+                    return queued
+                matches = flow.confirmed_station_targets(
+                    self._strategy_targets(previous), candidates,
+                )
+            if matches and (pinned or len(matches) == len(candidates)):
+                queued = self._queue_observed_station(frame, matches)
+                if queued is not None or len(matches) == len(candidates):
+                    return queued
+        observed = self._observe_station_targets(
+            frame, candidates, arrows_only=not survey, captured_at=captured_at,
+        )
+        if observed is None:
+            return State.FIND_RED_ICONS
+        if isinstance(observed, State):
+            return observed
+        return self._queue_observed_station(*observed)
+
+    def _queue_observed_station(
+        self, frame: np.ndarray, candidates: list[MatchCandidate],
+    ) -> State | None:
+        selected, target = self._register_station_view(frame, candidates)
+        if selected is None or selected == self.context.survey.income_wait:
+            return None
+        return self._queue_station(target)
+
+    def _register_station_view(
+        self, frame: np.ndarray, candidates: list[MatchCandidate],
+    ) -> tuple[Point | None, MatchCandidate | None]:
+        context = self.context
+        self._defer_first_if_due()
+        tolerance = self._config.red_icon.fast_min_distance
+        visible = flow.register_station_view(context, candidates, tolerance)
+        selected = flow.select_station(context, tolerance)
+        self._strategy_target_frame = frame.copy()
+        return selected, visible.get(selected) if selected is not None else None
 
     def _strategy_sweep_direction(self) -> int:
         context = self.context
@@ -1334,9 +1481,25 @@ class _HandlersMixin:
 
     def _move_station_camera(self, direction: int, *, prove_edge: bool = False) -> State:
         context = self.context
-        moved = self._strategy_scroll(direction)
-        if moved is None:
+        before = copy(self._vision.capture())
+        if context.survey.camera_y is not None:
+            surveyed = self._strategy_target_frame
+            if surveyed is None or not np.array_equal(surveyed, before):
+                if (station := self._station_opportunity(
+                    before, survey=True, previous=surveyed,
+                )) is not None:
+                    return station
+                # A full survey takes longer than a mirror frame. Check again before input.
+                before = copy(self._vision.capture())
+            if (interrupted := self._station_screen_interrupt(before)) is not None:
+                context.clear_station_target()
+                return interrupted
+            if (station := self._station_opportunity(before)) is not None:
+                return station
+        landing = self._strategy_scroll(direction, before)
+        if landing is None:
             return State.FIND_RED_ICONS
+        moved, previous, frame, arrows = landing
         if prove_edge and not moved and (direction < 0 or context.survey.camera_y is not None):
             context.strategy_stationary_count += 1
             if (direction > 0
@@ -1345,11 +1508,31 @@ class _HandlersMixin:
                 context.strategy_stationary_count = 0
         else:
             context.strategy_stationary_count = 0
+        if (direction < 0 and context.survey.camera_y is None
+                and context.strategy_stationary_count >= _VIEWPORT_REQUIRED_STILL_SAMPLES):
+            if (interrupted := self._station_screen_interrupt(frame)) is not None:
+                context.invalidate_viewport()
+                return interrupted
+            self._seek_station_edge()
+            self._remember_station_top(frame)
+        if (station := self._station_opportunity(
+            frame, survey=True, previous=previous, confirmed=arrows,
+        )) is not None:
+            return station
         return State.UPGRADE_STATS
+
+    def _remember_station_top(self, frame: np.ndarray) -> None:
+        if self._strategy_top_frame is not None and not self._vision.station_view_still(
+            self._strategy_top_frame, frame,
+        ):
+            self.context.invalidate_viewport()
+            raise _ViewportError("Cannot reacquire the original restaurant top")
+        self._strategy_top_frame = frame.copy()
 
     def _strategy_locate(self, frame: np.ndarray) -> State:
         context = self.context
         self._defer_first_if_due()
+        context.survey.income_wait = None
         ready = self._dismiss_station_panel(frame)
         if ready is None:
             return State.FIND_RED_ICONS
@@ -1364,23 +1547,14 @@ class _HandlersMixin:
             seek = self._seek_station_edge()
             if seek is not None:
                 return seek
-            if self._strategy_top_frame is not None and not self._vision.station_view_still(
-                self._strategy_top_frame, ready,
-            ):
-                context.invalidate_viewport()
-                raise _ViewportError("Cannot reacquire the original restaurant top")
-            self._strategy_top_frame = ready.copy()
+            self._remember_station_top(ready)
 
         observed = self._observe_station_targets(ready)
         if observed is None:
             return State.FIND_RED_ICONS
         if isinstance(observed, State):
             return observed
-        fresh, candidates = observed
-        tolerance = self._config.red_icon.fast_min_distance
-        visible = flow.register_station_view(context, candidates, tolerance)
-        self._strategy_target_frame = fresh.copy()
-        selected = flow.select_station(context, tolerance)
+        selected, target = self._register_station_view(*observed)
         if selected is None:
             if not survey.bottom_verified:
                 return self._move_station_camera(1, prove_edge=True)
@@ -1396,7 +1570,7 @@ class _HandlersMixin:
             context.stats_from_find = True
             return State.UPGRADE_STATS
 
-        return self._locate_selected_station(selected, visible.get(selected))
+        return self._locate_selected_station(selected, target)
 
     def _locate_selected_station(self, selected: Point, target: MatchCandidate | None) -> State:
         context = self.context
@@ -1411,24 +1585,31 @@ class _HandlersMixin:
             if 100 <= y < self._config.capture_regions.max_search_y and self._is_clickable((x, y)):
                 target = MatchCandidate("registeredStation", 1.0, (x, y),
                                         BoundingBox(x, y, x + 1, y + 1))
+        if (queued := self._queue_station(target)) is not None:
+            return queued
         if target is not None and survey.camera_y and target.center[1] < _MIN_STATION_TARGET_Y:
             # A full Level panel needs room above its station, outside the HUD.
             return self._move_station_camera(-1)
-        if target is None or not self._is_clickable(target.center):
-            camera_y = survey.camera_y
-            if camera_y is None:
-                return State.FIND_RED_ICONS
-            projected_y = selected[1] - camera_y
-            direction = 1 if projected_y > self._config.window.height // 2 else -1
-            return self._move_station_camera(direction)
+        if survey.camera_y is None:
+            return State.FIND_RED_ICONS
+        projected_y = selected[1] - survey.camera_y
+        direction = 1 if projected_y > self._config.window.height // 2 else -1
+        return self._move_station_camera(direction)
+
+    def _queue_station(self, target: MatchCandidate | None) -> State | None:
+        context = self.context
+        if (target is None or not self._is_clickable(target.center)
+                or (context.survey.camera_y and target.center[1] < _MIN_STATION_TARGET_Y)):
+            return None
         context.strategy_anchor = target.center
         context.target_viewport = context.viewport
         context.red_icons = [target]
         context.current_red_icon_index = 0
         context.station_tapped = False
+        context.stats_from_find = context.scan_boxes_after_scroll = False
         context.reset_station_scrolls()
         logger.info("Selected %s station %s at screen %s", context.gameplay_phase.value,
-                    selected, target.center)
+                    context.survey.selected, target.center)
         return State.CLICK_RED_ICON
 
     def _end_unlock_sequence(self, *, completed: bool) -> None:

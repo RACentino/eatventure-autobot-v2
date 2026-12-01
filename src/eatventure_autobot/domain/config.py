@@ -426,17 +426,10 @@ class ScrollConfig:
     # duration: the shortest tested drag >= 1.5 x F max (185 ms) that always moved the camera:
     # 0.2 s moved 28/28 (0.15 s 12/12, 0.1 s 3/4, 0.0 s 0/4). A drag that does not move reads as a
     # camera edge to the strategy sweep. The camera comes to rest 172-602 ms after the release.
-    # Strategy mode (_strategy_scroll) waits post_scroll_settle + interval_pause blind, then samples
-    # every strategy.target_observation_interval until two consecutive still pairs, within
-    # max(12, ceil(12 x settle / interval)) samples, so the settle also sets the give-up allowance
-    # (~12 x settle); running out raises the viewport error that stops the bot. Replayed on 12
-    # recorded 0.2 s drags at interval 0.05, every setting below exited on a frame at rest: settle
-    # 0.15 + pause 0.05 at 646 ms mean / 770 max after the release; settle 0.25-0.35 + pause 0.05
-    # at 663-665 mean / 784-808 max. Settle 0 leaves only 12 samples, which ran out on 1 of 12
-    # drags (9 of 12 at interval 0.034). Settle 0.3 costs ~20 ms per scroll over 0.15 and doubles
-    # the allowance to 72 samples (3.6 s of waits, 6 x the slowest rest), since the camera is rarely
-    # at rest before 0.5 s anyway. Pause 0.05 >= interval, so the first still pair starts at the
-    # pause. The settle is also the liveness/anchor re-check pause in strategy FIND_RED_ICONS.
+    # Strategy samples from release. A tracked pan and two still pairs of changing frames can
+    # reveal a station early. Unchanged drags retain the calibrated settle + pause and stillness
+    # window (0.4 s at defaults). The extra 72 observations allow 3.6 s for a slow landing.
+    # The settle is also the liveness/anchor re-check pause in strategy FIND_RED_ICONS.
     # Legacy caveat (strategy.enabled False): the legacy scroll waits only settle + pause (0.35 s)
     # before the box scan, while the camera may move for up to 0.6 s.
     interval_pause: float = 0.05
@@ -653,11 +646,7 @@ class StrategyConfig:
     # Original 3/3/6/6 sweep, then one directed endpoint pass (up to 6 travel + 2 checks).
     # Stop as soon as the required edge/target is verified; no third oscillation cycle.
     viewport_limit: int = 26
-    # Spacing of the post-scroll stillness samples, of the two pre-hold verify rounds and the
-    # minimum spacing of the three target views. 0.05: two sampler steps (2 x (0.05 + 0.016)) =
-    # 132 ms > F max 123, so two "still" readings in a row are never the same frame twice; the
-    # verify rounds are >= 86 + 50 = 136 ms apart (always a new frame); a target view itself takes
-    # >= 90 ms, so the views get no added wait. Replay result: see ScrollConfig.
+    # Minimum interval between target observations, landing samples and pre-hold verify rounds.
     target_observation_interval: float = 0.05
     # Count from the first panel attached to FIRST. A MAX at the deadline takes the SECOND route.
     first_station_timeout_seconds: float = 120.0

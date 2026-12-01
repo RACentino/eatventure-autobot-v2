@@ -133,6 +133,8 @@ class _RecoveryMixin:
         # check_forbidden=False: the X is the intended target, wherever the popup puts it (same
         # precedent as the stats button).
         clicked = self._input.click(x, y, check_forbidden=False)
+        if self._config.strategy.enabled:
+            context.clear_station_target()
         if clicked:
             context.close_clicks += 1
             context.recovery_taps += recovery
