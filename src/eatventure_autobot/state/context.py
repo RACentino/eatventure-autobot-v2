@@ -53,6 +53,8 @@ class StationSurvey:
     first_override: Point | None = None
     last_override: Point | None = None
     income_wait: Point | None = None  # Give a cash-locked station one stats and crate pass.
+    panel_wait_pose: tuple[Point, int] | None = None  # Last tap and camera Y, for observation only.
+    cash_unlock_sent: bool = False
 
 
 @dataclass
@@ -202,6 +204,11 @@ class FlowContext:
         self.red_icons.clear()
         self.current_red_icon_index = 0
 
+    def reset_station_interaction(self) -> None:
+        self.strategy_unknown_panels = 0
+        self.survey.panel_wait_pose = None
+        self.survey.cash_unlock_sent = False
+
     def invalidate_viewport(self) -> None:
         self.viewport += 1
         self.clear_station_target()
@@ -263,7 +270,6 @@ class FlowContext:
         self.upgrade_found_in_cycle = False
         self.work_done = False
         self.consecutive_failed_upgrade_searches = 0
-        self.strategy_unknown_panels = 0
         self.strategy_reanchored = False
         self.strategy_fresh_entry = 0
         self.idle_scrolls = 0

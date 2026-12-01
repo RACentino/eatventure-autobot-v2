@@ -315,6 +315,9 @@ class _HandlersMixin:
                 return State.FIND_RED_ICONS
             clicked = self._station_click(target.center)
             context.station_tapped = clicked
+            if clicked:
+                logger.info("Tapped %s station %s at screen %s", context.gameplay_phase.value,
+                            context.survey.selected, target.center)
             return State.CHECK_UNLOCK if clicked else State.FIND_RED_ICONS
         offset_x, offset_y = self._config.red_icon.offset
         x, y = target.center[0] + offset_x, target.center[1] + offset_y
@@ -340,60 +343,71 @@ class _HandlersMixin:
     def _check_selected_unlock(self) -> State:
         context = self.context
         previous: Point | None = None
-        for _ in range(self._config.upgrade_station.search_attempts):
-            frame = self._vision.capture(max_y=self._config.capture_regions.max_search_y)
+        attempts = max(2, self._config.upgrade_station.search_attempts)
+        for attempt in range(attempts):
+            frame = self._vision.capture(
+                max_y=self._config.capture_regions.upgrade_station_search_y,
+            )
             read = self._read_active_station(frame)
-            if read.state == StationPanel.MAX:
-                return State.FIND_RED_ICONS
-            if context.strategy_anchor is None:
+            if read.state == StationPanel.MAX or context.strategy_anchor is None:
                 return State.FIND_RED_ICONS
             if read.state == StationPanel.LOCKED:
-                context.survey.income_wait = context.survey.selected
-                context.stats_from_find = True
-                return State.UPGRADE_STATS
+                return self._station_income_wait()
             if read.upgrade is not None and self._is_clickable(read.upgrade.center):
+                context.survey.income_wait = None
                 return flow.decide_search_upgrade_station(
                     context, self._config.upgrade_station,
                     flow.UpgradeStationSearchObservation(True, read.upgrade.center, 1),
                 )
-            if read.unlock is not None and self._is_clickable(read.unlock.center):
+            if (read.unlock is not None and not context.survey.cash_unlock_sent
+                    and self._is_clickable(read.unlock.center)):
                 point = read.unlock.center
                 if previous is not None and math.dist(previous, point) <= _POPUP_STILL_PX:
                     clicked = self._station_click(point)
                     if self._defer_first_if_due() or context.strategy_anchor is None:
                         return State.FIND_RED_ICONS
                     if clicked:
+                        context.survey.cash_unlock_sent = True
                         context.check_unlock_clicks += 1
+                        logger.info("Dispatched cash unlock for station %s at %s",
+                                    context.survey.selected, point)
                         self._sleep(self._config.level_transition.unlock_settle_delay)
-                    return flow.decide_check_unlock(True, clicked)
+                        return State.SEARCH_UPGRADE_STATION
+                    return self._station_panel_failed("cash unlock input failed")
                 previous = point
             else:
                 previous = None
-            if not self._sleep(self._config.strategy.target_observation_interval):
+            if attempt + 1 < attempts and not self._sleep(
+                self._config.strategy.target_observation_interval
+            ):
                 return State.FIND_RED_ICONS
-        self._unknown_station_panel()
+        reason = "panel absent"
+        if read.bounds is not None:
+            reason = ("waiting for Level card" if context.survey.cash_unlock_sent
+                      else "control unreadable")
+        elif self._vision.station_panel_bounds(frame) is not None:
+            reason = "panel pointer unverified"
+        return self._station_panel_failed(reason)
+
+    def _station_income_wait(self) -> State:
+        context = self.context
+        context.strategy_unknown_panels = 0
+        context.survey.panel_wait_pose = None
+        context.survey.income_wait = context.survey.selected
         context.stats_from_find = True
         return State.UPGRADE_STATS
 
     def _handle_search_upgrade_station(self) -> State:
+        if self._config.strategy.enabled:
+            return self._check_selected_unlock()
         station = self._config.upgrade_station
         attempt = self.context.state_attempt
         threshold = self._config.thresholds.upgrade_station
         if attempt > 2:
             threshold -= station.threshold_relaxation
         max_y = self._config.capture_regions.upgrade_station_search_y
-        frame = (self._vision.capture(max_y=max_y) if self._config.strategy.enabled
-                 else self._capture_first_asset_frame(max_y))
-        if self._config.strategy.enabled:
-            read = self._read_active_station(frame)
-            if self.context.strategy_anchor is None:
-                return State.FIND_RED_ICONS
-            if read.upgrade is None:
-                self.context.stats_from_find = True
-                return State.UPGRADE_STATS
-            position = read.upgrade.center if self._is_clickable(read.upgrade.center) else None
-        else:
-            position = self._clickable_upgrade(frame, threshold)
+        frame = self._capture_first_asset_frame(max_y)
+        position = self._clickable_upgrade(frame, threshold)
         found = position is not None
         # Verified v1: no scrcpy-recovery delay in the search itself (only the hold monitor has
         # one), and no sleep before giving up on the last attempt.
@@ -415,7 +429,7 @@ class _HandlersMixin:
         if candidate and self._defer_first_if_due():
             return State.FIND_RED_ICONS
         position = self.context.upgrade_station_pos
-        if position is None or not self._is_clickable(position):
+        if not candidate and (position is None or not self._is_clickable(position)):
             return flow.decide_hold_upgrade_station(
                 self.context,
                 self._config.flow_timing,
@@ -426,6 +440,10 @@ class _HandlersMixin:
         if candidate and (self._defer_first_if_due() or not self.context.station_tapped):
             return State.FIND_RED_ICONS
         if verified is None:
+            if candidate:
+                if self.context.survey.income_wait is not None:
+                    return self._station_income_wait()
+                return self._station_panel_failed("upgrade did not settle")
             return flow.decide_hold_upgrade_station(
                 self.context,
                 self._config.flow_timing,
@@ -433,6 +451,11 @@ class _HandlersMixin:
             )
 
         target, relaxed_threshold = verified
+        selected = self.context.survey.selected
+        if candidate:
+            self.context.upgrade_station_pos = target
+            logger.info("Verified upgrade for %s station %s at %s",
+                        self.context.gameplay_phase.value, selected, target)
         check_interval = max(
             station.hold_check_interval_min,
             min(station.hold_check_interval_max, station.verify_search_interval),
@@ -452,27 +475,38 @@ class _HandlersMixin:
         else:
             held = self._input.hold_at(*target, station.click_hold_max_duration,
                                        check_interval, monitor)
+        if candidate:
+            logger.info("Upgrade hold at %s completed=%s", target, held)
+            if not held:
+                return self._station_panel_failed("upgrade hold input failed")
         panel_region = None
+        follow_up = None
         if held:
             self._record_hold(time.monotonic() - hold_started)
-            if self._config.strategy.enabled:
+            if candidate and self.context.station_tapped:
                 frame = self._vision.capture()
                 read = self._read_active_station(frame)
+                logger.info("Station %s panel after upgrade hold: %s", selected, read.state.value)
                 if read.state == StationPanel.UNKNOWN:
-                    return State.FIND_RED_ICONS
-                panel_region = read.bounds
+                    follow_up = self._station_panel_failed("panel lost after hold")
+                else:
+                    self.context.reset_station_interaction()
+                    panel_region = read.bounds
+                    if read.state == StationPanel.LOCKED:
+                        follow_up = self._station_income_wait()
         if candidate and (self._defer_first_if_due() or not self.context.station_tapped):
-            return State.FIND_RED_ICONS
+            follow_up = State.FIND_RED_ICONS
         post_ok = (
-            held
+            held and follow_up is None
             and self._click_idle(panel_region)
             and self._sleep(self._config.flow_timing.state_delay)
         )
-        return flow.decide_hold_upgrade_station(
+        next_state = flow.decide_hold_upgrade_station(
             self.context,
             self._config.flow_timing,
             flow.UpgradeHoldObservation(True, True, held, post_ok, verified_position=target),
         )
+        return follow_up or next_state
 
     def _defer_first_if_due(self) -> bool:
         now = self._clock()
@@ -502,16 +536,24 @@ class _HandlersMixin:
         reference = self._strategy_target_frame
         if anchor is None or context.target_viewport != context.viewport or reference is None:
             return StationPanelRead()
+        if (self._stop_requested.is_set() or not self._input.is_target_foreground()
+                or self._vision.find_close_buttons(frame)
+                or self._vision.find_new_level_button(
+                    frame[:self._config.capture_regions.max_search_y],
+                ).found):
+            context.clear_station_target()
+            return StationPanelRead()
         if survey.camera_y is not None and survey.selected is not None:
             projected = (survey.selected[0], survey.selected[1] - survey.camera_y)
             if math.dist(projected, anchor) >= self._config.red_icon.fast_min_distance:
                 context.clear_station_target()
                 return StationPanelRead()
         bounds = self._vision.station_panel_bounds(frame)
-        if bounds is None:
-            return StationPanelRead()
-        if not self._vision.panel_points_to(frame, bounds, anchor):
-            context.clear_station_target()
+        if bounds is None or not self._vision.panel_points_to(frame, bounds, anchor):
+            # The card header can match one frame before its pointer finishes opening.
+            shift = self._vision.station_pan(reference, frame)
+            if shift is not None and max(map(abs, shift)) > _POPUP_STILL_PX:
+                context.invalidate_viewport()
             return StationPanelRead()
         if not self._vision.station_view_still(reference, frame):
             context.invalidate_viewport()
@@ -526,6 +568,8 @@ class _HandlersMixin:
         context = self.context
         survey = context.survey
         read = self._selected_station_panel(frame)
+        if read.upgrade is None:
+            context.upgrade_station_pos = None
         anchor = context.strategy_anchor
         phase = context.gameplay_phase
         if read.bounds is not None and anchor is not None:
@@ -533,8 +577,8 @@ class _HandlersMixin:
             if survey.selected is None:
                 survey.selected = (anchor[0], anchor[1] + (survey.camera_y or 0))
             context.station_tapped = True
-            if read.state != StationPanel.UNKNOWN:
-                context.strategy_unknown_panels = 0
+            if read.state == StationPanel.MAX:
+                logger.info("Confirmed MAX for %s station %s", phase.value, survey.selected)
             flow.observe_station(context, read.state, captured_at,
                                  self._config.strategy.first_station_timeout_seconds)
         if phase == GameplayPhase.FIRST and phase != context.gameplay_phase:
@@ -545,18 +589,29 @@ class _HandlersMixin:
             return StationPanelRead()
         return read
 
-    def _unknown_station_panel(self) -> None:
-        self.context.strategy_unknown_panels += 1
-        if self.context.strategy_unknown_panels >= self._config.upgrade_station.search_attempts:
-            if self._recover_stalled_mirror():
-                return
-            self.context.invalidate_viewport()
-            raise ObservationError("Station panel remained UNKNOWN; retry localization")
+    def _station_panel_failed(self, reason: str) -> State:
+        context = self.context
+        survey = context.survey
+        anchor, camera = context.strategy_anchor, survey.camera_y
+        if (self._stop_requested.is_set() or self._defer_first_if_due()
+                or anchor is None or survey.selected is None):
+            return State.FIND_RED_ICONS
+        context.strategy_unknown_panels += 1
+        if context.strategy_unknown_panels == 1:
+            action = "reacquiring camera"
+            context.invalidate_viewport()
+        else:
+            action = "waiting for station evidence"
+            survey.panel_wait_pose = (anchor, survey.selected[1] - anchor[1]
+                                      if camera is None else camera)
+            context.clear_station_target()
+            self._recover_stalled_mirror()
+        logger.warning("Station %s at %s attempt %d: %s; %s", survey.selected, anchor,
+                       context.strategy_unknown_panels, reason, action)
+        return State.FIND_RED_ICONS
 
     def _verify_upgrade_station_round(self) -> tuple[Point, float] | None:
-        """One full verify_search_attempts retry loop: base threshold on the first attempt,
-        relaxed threshold afterward. Used for the single verification round in
-        _verify_upgrade_station."""
+        """One legacy verification round, with threshold relaxation after the first miss."""
         station = self._config.upgrade_station
         base = self._config.thresholds.upgrade_station
         relaxed = base - station.threshold_relaxation
@@ -566,12 +621,7 @@ class _HandlersMixin:
             frame = self._vision.capture(
                 max_y=self._config.capture_regions.upgrade_station_search_y
             )
-            if self._config.strategy.enabled:
-                button = self._read_active_station(frame).upgrade
-                if button is None:
-                    return None
-            else:
-                button = self._vision.find_upgrade_station(frame, threshold).best
+            button = self._vision.find_upgrade_station(frame, threshold).best
             if button is not None and self._is_clickable(button.center):
                 return button.center, relaxed
             # v1 doesn't sleep before giving up on the last attempt.
@@ -586,27 +636,49 @@ class _HandlersMixin:
         if not self._sleep(station.verify_settle_delay):
             return None
 
+        if self._config.strategy.enabled:
+            previous: Point | None = None
+            attempts = max(2, station.verify_search_attempts)
+            relaxed = self._config.thresholds.upgrade_station - station.threshold_relaxation
+            for attempt in range(attempts):
+                frame = self._vision.capture(
+                    max_y=self._config.capture_regions.upgrade_station_search_y,
+                )
+                read = self._read_active_station(frame)
+                if self.context.strategy_anchor is None or read.state == StationPanel.MAX:
+                    return None
+                if read.state == StationPanel.LOCKED:
+                    self.context.survey.income_wait = self.context.survey.selected
+                    return None
+                button = read.upgrade
+                if button is not None and self._is_clickable(button.center):
+                    if (previous is not None
+                            and math.dist(previous, button.center) <= _POPUP_STILL_PX):
+                        return button.center, relaxed
+                    previous = button.center
+                else:
+                    previous = None
+                if attempt + 1 < attempts and not self._sleep(
+                    self._config.strategy.target_observation_interval,
+                ):
+                    return None
+            return None
+
         first = self._verify_upgrade_station_round()
         if first is None:
             logger.info("Upgrade station was not visible during verification")
             return None
 
         target, _ = first
-        candidate = self._config.strategy.enabled
-        if not candidate and not self._input.precise_click(*target):
+        if not self._input.precise_click(*target):
             logger.info("Upgrade station verification click failed at (%s, %s)", *target)
             return None
-        interval = (self._config.strategy.target_observation_interval if candidate
-                    else station.verify_settle_delay)
-        if not self._sleep(interval):
+        if not self._sleep(station.verify_settle_delay):
             return None
 
         second = self._verify_upgrade_station_round()
         if second is None:
             logger.info("Upgrade station was not visible during verification")
-            return None
-        if candidate and math.dist(target, second[0]) > _POPUP_STILL_PX:
-            logger.info("Upgrade control moved between verification frames; retrying")
             return None
         return second
 
@@ -1232,6 +1304,9 @@ class _HandlersMixin:
 
     def _handle_strategy_find(self, frame: np.ndarray) -> State:
         context = self.context
+        if context.survey.panel_wait_pose is not None:
+            ready = self._wait_for_station_panel(frame, context.survey.panel_wait_pose)
+            return State.FIND_RED_ICONS if self._defer_first_if_due() else ready
         thumb = _frame_thumbnail(frame)
         previous = self._strategy_health_thumb
         now = self._clock()
@@ -1269,6 +1344,74 @@ class _HandlersMixin:
                 self._progress.checkpoint("recovery")
             logger.warning("%s; suspending input while checking screen liveness", exc)
             return State.FIND_RED_ICONS
+
+    def _wait_for_station_panel(self, frame: np.ndarray, pose: tuple[Point, int]) -> State:
+        """Resume only on an owned card or a newly observed position for the same world station."""
+        context = self.context
+        survey = context.survey
+        reference = self._strategy_target_frame
+        if (not self._sleep(self._config.strategy.target_observation_interval)
+                or reference is None or survey.selected is None):
+            return State.FIND_RED_ICONS
+        anchor, camera = pose
+        shift = (0, 0) if self._vision.station_view_still(reference, frame) else (
+            self._vision.station_pan(reference, frame)
+        )
+        if shift is None:
+            return State.FIND_RED_ICONS
+        projected = (anchor[0] + shift[0], anchor[1] + shift[1])
+        camera -= shift[1]
+        if self._vision.station_panel_bounds(frame) is not None:
+            survey.camera_y = camera
+            context.strategy_anchor, context.target_viewport = projected, context.viewport
+            if shift != (0, 0):
+                self._strategy_target_frame = frame.copy()
+            read = self._read_active_station(frame, self._asset_captured_at)
+            if read.state == StationPanel.MAX or survey.panel_wait_pose is None:
+                return State.FIND_RED_ICONS
+            if read.state == StationPanel.LOCKED:
+                return self._station_income_wait()
+            if (read.upgrade is not None
+                    or (read.unlock is not None and not survey.cash_unlock_sent)):
+                survey.panel_wait_pose = None
+                logger.info("Station %s resumed from its attached card", survey.selected)
+                return State.CHECK_UNLOCK
+            self._strategy_target_frame = reference
+            context.clear_station_target()
+            return State.FIND_RED_ICONS
+
+        tolerance = self._config.red_icon.fast_min_distance
+
+        def changed_targets(view: np.ndarray) -> list[MatchCandidate]:
+            candidates = []
+            for target in self._strategy_targets(view):
+                x, y = target.center
+                if (math.dist(anchor, target.center) <= _POPUP_STILL_PX
+                        or math.dist(projected, target.center) >= tolerance):
+                    continue
+                nearby = [world for world in survey.stations
+                          if math.dist((x, y + camera), world) < tolerance]
+                if nearby == [survey.selected]:
+                    candidates.append(target)
+            return candidates
+
+        seen = changed_targets(frame)
+        if not seen or not self._sleep(self._config.strategy.target_observation_interval):
+            return State.FIND_RED_ICONS
+        fresh = self._vision.capture()[:frame.shape[0]]
+        if (interrupted := self._station_screen_interrupt(fresh)) is not None:
+            return interrupted
+        if self._vision.viewport_still(frame, fresh) is not True:
+            return State.FIND_RED_ICONS
+        confirmed = flow.confirmed_station_targets(seen, changed_targets(fresh))
+        if len(confirmed) == 1 and not self._defer_first_if_due():
+            survey.camera_y = camera
+            survey.panel_wait_pose = None
+            if (queued := self._queue_station(confirmed[0])) is not None:
+                self._strategy_target_frame = fresh.copy()
+                return queued
+            survey.panel_wait_pose = pose
+        return State.FIND_RED_ICONS
 
     def _strategy_targets(self, frame: np.ndarray) -> list[MatchCandidate]:
         targets = [target for target in self._vision.station_targets(frame)
@@ -1598,7 +1741,8 @@ class _HandlersMixin:
 
     def _queue_station(self, target: MatchCandidate | None) -> State | None:
         context = self.context
-        if (target is None or not self._is_clickable(target.center)
+        if (context.survey.panel_wait_pose is not None
+                or target is None or not self._is_clickable(target.center)
                 or (context.survey.camera_y and target.center[1] < _MIN_STATION_TARGET_Y)):
             return None
         context.strategy_anchor = target.center
@@ -1608,8 +1752,8 @@ class _HandlersMixin:
         context.station_tapped = False
         context.stats_from_find = context.scan_boxes_after_scroll = False
         context.reset_station_scrolls()
-        logger.info("Selected %s station %s at screen %s", context.gameplay_phase.value,
-                    context.survey.selected, target.center)
+        logger.info("Selected %s station %s at screen %s (tap queued)",
+                    context.gameplay_phase.value, context.survey.selected, target.center)
         return State.CLICK_RED_ICON
 
     def _end_unlock_sequence(self, *, completed: bool) -> None:

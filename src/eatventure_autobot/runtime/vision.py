@@ -592,19 +592,23 @@ class GameVision:
             return False
 
         def white_runs(y: int) -> list[tuple[int, int]]:
-            pixels = frame[y, bounds.x_min:bounds.x_max].min(axis=1) >= 245
-            edges = np.flatnonzero(np.diff(np.pad(pixels, 1))) + bounds.x_min
+            # A matched header can cut through a complete pointer on an edge-clamped card.
+            pixels = frame[y].min(axis=1) >= 245
+            edges = np.flatnonzero(np.diff(np.pad(pixels, 1)))
             return [(int(left), int(right)) for left, right in edges.reshape(-1, 2)]
 
         tips: list[Point] = []
         taper = [white_runs(base + offset) for offset in range(1, _TAIL_SAMPLE_GAP + 1)]
         for left, right in white_runs(base):
             width = right - left
-            if not _TAIL_RUN_WIDTH[0] <= width <= _TAIL_RUN_WIDTH[1]:
+            center = (left + right) // 2
+            if (not _TAIL_RUN_WIDTH[0] <= width <= _TAIL_RUN_WIDTH[1]
+                    or not bounds.x_min <= center < bounds.x_max
+                    or left == 0 or right == frame.shape[1]):
                 continue
             if all(any(abs(lo - left - offset) <= 2 and abs(right - hi - offset) <= 2
                        for lo, hi in runs) for offset, runs in enumerate(taper, 1)):
-                tips.append(((left + right) // 2, base + width // 2))
+                tips.append((center, base + width // 2))
         if len(tips) != 1:
             return False
         x, y = tips[0]

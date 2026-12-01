@@ -219,8 +219,9 @@ class _RecoveryMixin:
         return changing
 
     def _apply_watchdog(self, current_state: State) -> None:
-        if current_state == State.CONFIRM_RESTAURANT:
-            self._watchdog.reset()  # this observation has its own longer loading deadline
+        if (current_state == State.CONFIRM_RESTAURANT or
+                (current_state == State.FIND_RED_ICONS and self.context.survey.panel_wait_pose)):
+            self._watchdog.reset()  # An intentional observation wait can outlast the watchdog.
             return
         verdict = self._watchdog.tick(current_state)
         if verdict is WatchdogVerdict.OK:

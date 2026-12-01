@@ -58,7 +58,7 @@ FLOW_REVISION = (
     "consistent-last-two-views-v1; economy-footer-preemption-v1; "
     "open-upgrade-handoff-v1; repeat-hold-observation-v1; shared-renovation-frame-v1; "
     "step-local-asset-frame-v1; bounded-panel-preprocessing-v1; completed-drag-sweep-v1; "
-    "timed-station-route-v1"
+    "timed-station-route-v1; settled-station-panel-v1"
 )
 
 

@@ -579,8 +579,10 @@ def select_station(
         if not survey.bottom_verified:
             return None
         survey.selected = next((p for p in reversed(ordered) if p not in survey.completed), None)
-    if previous is not None and previous != survey.selected:
-        context.clear_station_target()
+    if previous != survey.selected:
+        context.reset_station_interaction()
+        if previous is not None:
+            context.clear_station_target()
     return survey.selected
 
 
@@ -592,6 +594,7 @@ def expire_first(context: FlowContext, now: float) -> bool:
     context.gameplay_phase = GameplayPhase.SECOND
     context.first_station_deferred = survey.first not in survey.completed
     context.first_station_deadline = survey.selected = None
+    context.reset_station_interaction()
     context.clear_station_target()
     context.reset_station_scrolls()
     return True
@@ -628,5 +631,6 @@ def observe_station(
         context.first_station_deferred = False
         context.gameplay_phase = GameplayPhase.REVERSE_MIDDLE
     context.first_station_deadline = survey.selected = None
+    context.reset_station_interaction()
     context.clear_station_target()
     context.reset_station_scrolls()
