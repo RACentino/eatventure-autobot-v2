@@ -71,12 +71,12 @@ class ScrcpyRecoveryConfig:
     box_delay: float = 0.0
     # The second look before a hold is released must be a different frame (a false release costs
     # a full re-acquire): F max 123 - hold miss-check minimum 40 = 83 -> 0.084.
-    upgrade_delay: float = 0.084
+    upgrade_delay: float = 0.0
     # Station tap -> panel settled: max 265 ms after click() return (n=36, 33 ms press), so the
     # CHECK_UNLOCK read never meets a panel still animating in (an UNKNOWN read wastes a cycle).
     # The red-X pre-check before it (>= 15 ms) is extra margin. Also covers the dismissal close
     # (max 178 ms) in _dismiss_station_panel.
-    action_settle_delay: float = 0.27
+    action_settle_delay: float = 0.0
     # 0 disables the probe: each probe scan costs ~98 ms (station match), an early exit needs three
     # scans, and the last scan can overrun the deadline, so a 0.27 s plain sleep is faster.
     popup_probe_interval: float = 0.0
@@ -243,7 +243,7 @@ class UpgradeStationConfig:
     hold_check_interval_max: float = 0.0
     # Operator anchor: exactly 15.0 s, the longest one hold may press. It is one handler call, not
     # a repeated state, so the stall watchdog never counts it.
-    click_hold_max_duration: float = 15.0
+    click_hold_max_duration: float = 0.0
     # Strategy mode: the pre-hold verify needs two consecutive reads at the same spot. True counts
     # the CHECK_UNLOCK read that queued the hold (context.upgrade_station_pos) as the first, so one
     # fresh matching read suffices: still two distinct frames, one read + one observation interval
@@ -267,10 +267,10 @@ class InputTimingConfig:
     # (1.55 ms) -> 0.002 before a re-warp.
     click_delay: float = 0.0
     move_delay: float = 0.0
-    mouse_down_duration: float = 0.033
+    mouse_down_duration: float = 0.0
     mouse_up_duration: float = 0.0
     retry_count: int = 3
-    retry_delay: float = 0.002
+    retry_delay: float = 0.0
     # Operator pin: hover inactive and 0.
     hover_enabled: bool = False
     hover_duration: float = 0.0
@@ -301,11 +301,11 @@ class FlowTimingConfig:
     # mechanism: an earlier greenfield-only "no progress across changing states" addition was
     # removed after live evidence showed it resetting the oscillating scroll search before it could
     # complete a widening sweep, actively preventing the progress it was meant to detect.
-    state_stall_timeout_seconds: float = 13.5
+    state_stall_timeout_seconds: float = 0.0
     # Idle-loop wake period after every step (also the hotkey poll and the stats-panel poll
     # floor): the smallest nonzero wait. At ~2.4 steps/s it adds ~0.24% to run time; 0 would
     # busy-spin a core while the bot is stopped or waiting for the event-count prompt.
-    event_loop_interval: float = 0.001
+    event_loop_interval: float = 0.0
     # 0: in strategy mode CHECK_NEW_LEVEL's idle click is a no-op, so this would be pure dead time,
     # and WAIT_FOR_UNLOCK's dialog settle is carried by level_transition.settle_delay (Open click)
     # while its retries are spaced by unlock_search_interval. Legacy caveat: legacy mode's real
@@ -320,12 +320,12 @@ class FlowTimingConfig:
     # on every single step. Measured: relocate 2.5 ms p50 / 5.2 p99 (13 windows), cheap path ~0.
     # 5.2 ms / 2.0 s = 0.26% of wall time; a window resized by hand is corrected within 2 s
     # (captures already follow a moved window on every grab).
-    window_relocate_interval: float = 2.0
+    window_relocate_interval: float = 0.0
     # Period of the INFO "metrics" line (config fingerprint, per-state time share, levels, holds,
     # boxes) that makes levels/hour measurable from bot.log; 0 disables it, including the closing
     # line logged when the bot stops. 300 s: a crash loses at most 5 min of tallies, ~12 lines/hour,
     # and the line costs ~1 ms, so it has no bearing on speed.
-    metrics_log_interval: float = 300.0
+    metrics_log_interval: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -349,8 +349,8 @@ class ClickTargetConfig:
 @dataclass(frozen=True, slots=True)
 class StatsUpgradeConfig:
     # Operator pins: a 1.5 s burst with a 16 ms pause between taps.
-    click_duration: float = 1.5
-    click_delay: float = 0.016
+    click_duration: float = 0.0
+    click_delay: float = 0.0
     # Added dwell only: native input still sends separate ordered press/release events. 0: a 0 ms
     # press registered (6/6 live taps), and throughput (taps per burst), not response latency, is
     # what counts here, so no dwell gets the most taps into the pinned 1.5 s.
@@ -359,14 +359,14 @@ class StatsUpgradeConfig:
     # A deadline, not a sleep: the poll returns the moment the panel is ready (203-247 ms, n=16).
     # 2 x the measured max: only a panel that never opens waits it out, and a short deadline would
     # skip a whole burst.
-    panel_ready_timeout: float = 0.5
+    panel_ready_timeout: float = 0.0
     # Log-only (Phase-1 measurement for an early burst stop): while the burst runs, a helper thread
     # samples the mean HSV saturation/value of a small patch at stats_upgrade_pos every
     # burst_probe_interval s and logs one "Stats burst probe" line per burst (numbers only). Each
     # sample grabs only the rows down to the button (~half a frame) and can delay one tap by
     # that grab, because taps check the window through the same capture lock. False = off.
     burst_probe: bool = True
-    burst_probe_interval: float = 0.25
+    burst_probe_interval: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,11 +380,11 @@ class LevelTransitionConfig:
     # Restaurant load, from the attempt to the 2nd confirmation: max 12.14 s (bot.log, n=213, none
     # unconfirmed). A deadline: 2 x 12.14 = 24.3 -> 24.5. It only waits this long when a transition
     # fails; giving up early on a slow load forfeits the level's credit.
-    confirmation_timeout: float = 24.5
+    confirmation_timeout: float = 0.0
     search_attempts: int = 2
     # Retry gap for the Open button (2nd attempt, no click before it), so it reads a new frame:
     # F max 123 - minimum try 26 (capture + new-level match) = 97 -> 0.098.
-    search_interval: float = 0.098
+    search_interval: float = 0.0
     # These dialogs could not be triggered on demand, so their settles use the slowest measured UI
     # transition on this rig (station panel 265 ms; the stats panel 247 and red X 176 are faster).
     # settle_delay: after the Open click (and the city "Okay"); it carries WAIT_FOR_UNLOCK's dialog
@@ -393,8 +393,8 @@ class LevelTransitionConfig:
     # dialog that the next, unverified tap at level_transition_pos needs; a miss costs a failed
     # transition (confirmation_timeout), so it gets one extra worst frame gap: 265 + 123 -> 0.39.
     # secondary_settle_delay 0: CONFIRM_RESTAURANT polls for the new restaurant itself.
-    settle_delay: float = 0.27
-    confirmation_delay: float = 0.39
+    settle_delay: float = 0.0
+    confirmation_delay: float = 0.0
     secondary_settle_delay: float = 0.0
     # v1's real, practical give-up point for WAIT_FOR_UNLOCK: reverted from the greenfield
     # redesign's 1000 (which relied on the 9s same-state watchdog as the sole backstop instead) per
@@ -403,10 +403,10 @@ class LevelTransitionConfig:
     # Gap between WAIT_FOR_UNLOCK tries and between CONFIRM_RESTAURANT polls, so each read is a new
     # frame (CONFIRM needs two separate sightings): F max 123 - the cheaper minimum of the two
     # (CONFIRM poll 36; unlock try 46) = 87 -> 0.088.
-    unlock_search_interval: float = 0.088
+    unlock_search_interval: float = 0.0
     # After an Unlock click (CHECK_UNLOCK's station unlock, WAIT_FOR_UNLOCK's dialog): the slowest
     # measured UI transition, 265 ms -> 0.27 (cannot be timed without spending on an unlock).
-    unlock_settle_delay: float = 0.27
+    unlock_settle_delay: float = 0.0
     # A greyed-out Unlock button (cash or a requirement is short) reads 0.85-0.90 against the 0.905
     # gate: 83% of 6,454 misses, and the last misses before a completion read the same as the
     # earliest, so retrying cannot turn it on within the ~4 s the retries last. With this on, the
@@ -428,8 +428,8 @@ class LevelTransitionConfig:
     # Open dialog, which do not depend on the camera having stopped, so the settle only has to
     # guarantee a frame rendered after the release: F max 123 -> 0.123. The pause adds nothing
     # on top of that: 0.
-    verification_scroll_duration: float = 0.2
-    verification_scroll_settle_delay: float = 0.123
+    verification_scroll_duration: float = 0.0
+    verification_scroll_settle_delay: float = 0.0
     verification_scroll_interval_pause: float = 0.0
 
 
@@ -449,9 +449,9 @@ class ScrollConfig:
     # The settle is also the liveness/anchor re-check pause in strategy FIND_RED_ICONS.
     # Legacy caveat (strategy.enabled False): the legacy scroll waits only settle + pause (0.35 s)
     # before the box scan, while the camera may move for up to 0.6 s.
-    interval_pause: float = 0.05
-    post_scroll_settle: float = 0.3
-    duration: float = 0.2
+    interval_pause: float = 0.0
+    post_scroll_settle: float = 0.0
+    duration: float = 0.0
     # Stall alert: after this many completed scrolls in a row with no box opened, upgrade held,
     # stats upgrade or level completed, log a WARNING and probe box detection on the next scan.
     # 150 idle passes is ~7 min in the no-work loop (FIND, UPGRADE_STATS, OPEN, SCROLL, OPEN:
@@ -484,7 +484,7 @@ class GameRecoveryConfig:
     # measurable, and a false trip force-stops the game while a late trip costs minutes on a rare
     # real freeze, so the window stays at the validated 300 s. That is also above the minimum the
     # flow needs (an ignored red X: suppress 29.5 + one storm 1.53, x 1.5 = 46.5 s).
-    stale_after_seconds: float = 300.0
+    stale_after_seconds: float = 0.0
     # The game's package is found once at start: the single installed package whose id contains
     # this (case-insensitive). Zero or several matches disable relaunch rather than guess.
     # Checked on the real phone (09-30): the game is com.hwqgrhhjfd.idlefastfood. "eatventure"
@@ -504,10 +504,10 @@ class GameRecoveryConfig:
     # From the 17 logged relaunches: the last cold-start popup X came <= 21.6 s after the relaunch
     # line (every window ended "screen changing"). 1.5 x 21.6 + close settle 0.18 + the 5 s
     # _RECOVERY_TAIL_SECONDS verdict = 37.6 -> 38.0. Runs only after a dead-game relaunch.
-    relaunch_settle_seconds: float = 38.0
+    relaunch_settle_seconds: float = 0.0
     # Pause between X scans when no X is on screen (recovery window), also the scrcpy-window poll
     # at startup: F max 123 - minimum X check 15 = 108 -> 0.108, so each scan reads a new frame.
-    recovery_poll_seconds: float = 0.108
+    recovery_poll_seconds: float = 0.0
     # Per adb call, and the wait for a launched scrcpy window (_prepare_mirror polls for
     # command_timeout) or for one to exit. Slowest measured adb call: monkey 1,341 ms (n=20,
     # no-op package); screencap 802 ms. scrcpy's cold start could not be timed without stopping
@@ -515,7 +515,7 @@ class GameRecoveryConfig:
     # each relaunching scrcpy, so a too-short value loops. A timeout on the per-second
     # `adb devices` check reads as a disconnect and needs a manual restart. Only a failing call
     # waits this long: 10.0 (7.5 x the slowest adb call). UNMEASURED part: scrcpy cold start.
-    command_timeout: float = 10.0
+    command_timeout: float = 0.0
     # The 1 Hz device check (adb devices + dumpsys window displays, ~70-106 ms measured) runs on a
     # background thread while the bot runs; the step reads its latest result instead of blocking.
     # Reactions (disconnect, relaunch, stop) stay on the bot thread. A result older than 2.5 s, or a
@@ -536,12 +536,12 @@ class ResumeConfig:
     # Seconds between checks; also the first backoff step after a failed live attempt (then x2 per
     # failure up to 900 s). Checks only run on a cursor sample, every 1 s (_RESUME_SAMPLE_SECONDS),
     # so 1.0 is the fastest that does anything; a check's window query costs ~3 ms (0.3% duty).
-    check_seconds: float = 1.0
+    check_seconds: float = 0.0
     # No key press and no cursor movement for this long before the bot may start itself: it never
     # takes the mouse from someone who is at the PC. Not measurable: a human-factors choice. It
     # costs nothing unattended (the last input is long past, so the first check resumes); it only
     # delays a resume while someone recently used the PC. 60 s counts reading as present.
-    idle_seconds: float = 60.0
+    idle_seconds: float = 0.0
     # Deprecated compatibility field; recoverable failures now retry indefinitely.
     max_attempts: int = 0
     # Bring the game window to the front when the PC has been idle for idle_seconds and the window
@@ -584,17 +584,17 @@ class CloseButtonConfig:
     # Wait after the tap, so the X is gone before the next capture (a second tap would land on
     # the scene under it). Live: the stats panel's X at (308, 250) stopped matching 130-176 ms
     # after the click's return (n=16) -> 0.18.
-    settle_delay: float = 0.18
+    settle_delay: float = 0.0
     # Guard for absolute priority: the same spot tapped this many times in a row means the tap is
     # not closing it (or it is not an X), so the rule stands down for suppress_seconds instead of
     # starving every other behaviour. One stuck storm is 6 x (X check 31 + tap 44 + settle 180) =
     # 1.53 s; 19 x that = 29.1 -> 29.5 s keeps the rule at <= 5% of the time if it never closes.
     max_consecutive_clicks: int = 6
-    suppress_seconds: float = 29.5
+    suppress_seconds: float = 0.0
     # Hard-lock layer 2: after any step in a New Level state, the X rule stays off this long, so
     # whatever dialog is still open runs exactly as it does without the rule: one full UI
     # transition, the slowest measured (265 ms) -> 0.27.
-    new_level_lock_seconds: float = 0.27
+    new_level_lock_seconds: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -605,7 +605,7 @@ class TelegramConfig:
     queue_maxsize: int = 100
     # TelegramNotifier._send's 5 s HTTP timeout applies to the connect and to each read separately,
     # so one post can take up to 2 x 5 s; 10.0 never abandons an in-flight request.
-    close_timeout: float = 10.0
+    close_timeout: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -669,9 +669,9 @@ class StrategyConfig:
     # Stop as soon as the required edge/target is verified; no third oscillation cycle.
     viewport_limit: int = 26
     # Minimum interval between target observations, landing samples and pre-hold verify rounds.
-    target_observation_interval: float = 0.05
+    target_observation_interval: float = 0.0
     # Count from the first panel attached to FIRST. A MAX at the deadline takes the SECOND route.
-    first_station_timeout_seconds: float = 120.0
+    first_station_timeout_seconds: float = 0.0
     # Add a layout only when a recording independently identifies the endpoint's ordinal.
     endpoint_layouts: tuple[StationLayout, ...] = ()
 
