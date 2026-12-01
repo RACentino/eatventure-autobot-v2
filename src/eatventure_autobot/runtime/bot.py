@@ -313,7 +313,7 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
             self.context.gameplay_phase = phase
             self.context.strategy_seek = True
             self.context.strategy_waiting_liveness = False
-            self.context.strategy_scrolls = self.context.strategy_stationary_count = 0
+            self.context.reset_station_scrolls()
             self._strategy_health_thumb = None
             if self._progress is not None:
                 self._progress.checkpoint("active")

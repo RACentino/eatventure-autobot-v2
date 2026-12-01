@@ -41,7 +41,9 @@ class FlowContext:
     target_viewport: int | None = None
     strategy_seek: bool = True
     strategy_fresh_entry: int = 0  # remaining localization probes at a confirmed arrival
+    # Accepted drags advance the sweep. All attempts count toward the viewport limit.
     strategy_scrolls: int = 0
+    strategy_scroll_attempts: int = field(default=0, kw_only=True)
     strategy_stationary_count: int = 0
     strategy_reanchored: bool = False
     strategy_waiting_liveness: bool = False
@@ -176,6 +178,11 @@ class FlowContext:
         self.maxed_positions.clear()
         self.upgrade_station_pos = None
         self.successful_red_icon_rows.clear()
+
+    def reset_station_scrolls(self) -> None:
+        self.strategy_scrolls = 0
+        self.strategy_scroll_attempts = 0
+        self.strategy_stationary_count = 0
 
     def reset_search_cycle(self) -> None:
         """Verified transcription of _reset_search_cycle(): the search-flow reset only. It

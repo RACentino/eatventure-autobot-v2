@@ -980,9 +980,9 @@ class _HandlersMixin:
 
     def _strategy_scroll(self, direction: int) -> bool | None:
         """False means unchanged views; True means changed/uncertain; None cancels the attempt."""
-        if self.context.strategy_scrolls >= self._config.strategy.viewport_limit:
+        if self.context.strategy_scroll_attempts >= self._config.strategy.viewport_limit:
             raise _ViewportError("Station viewport search limit reached; recalibrate localization")
-        self.context.strategy_scrolls += 1
+        self.context.strategy_scroll_attempts += 1
         before = self._vision.capture()
         scroll = self._config.scroll
         x, y = self._config.click_targets.scroll_start_pos
@@ -991,9 +991,10 @@ class _HandlersMixin:
         moved = self._input.drag(x, y, x, destination, duration=scroll.duration)
         if not moved:
             return None
-        logger.info("Station scroll %s (mouse drag %s): %s/%s gestures",
+        self.context.strategy_scrolls += 1
+        logger.info("Station scroll %s (mouse drag %s): %s/%s attempts",
                     "down" if direction > 0 else "up", "up" if direction > 0 else "down",
-                    self.context.strategy_scrolls, self._config.strategy.viewport_limit)
+                    self.context.strategy_scroll_attempts, self._config.strategy.viewport_limit)
         self.context.invalidate_viewport()
         if not self._sleep(scroll.post_scroll_settle):
             return None
@@ -1070,7 +1071,7 @@ class _HandlersMixin:
         remaining = context.strategy_scrolls
         scroll = self._config.scroll
         for cycle in range(1, scroll.max_cycles + 1):
-            for direction in (1, -1):
+            for direction in (1, -1):  # Scroll down (cursor up), then scroll up (cursor down).
                 leg_length = cycle * scroll.increment_step
                 if remaining < leg_length:
                     return direction
@@ -1145,7 +1146,7 @@ class _HandlersMixin:
             if still is False:
                 context.invalidate_viewport()
                 context.strategy_seek = True
-                context.strategy_scrolls = context.strategy_stationary_count = 0
+                context.reset_station_scrolls()
             elif still is True and self._is_clickable(anchor):
                 context.current_red_icon_index = 0
                 return State.CLICK_RED_ICON
@@ -1266,8 +1267,7 @@ class _HandlersMixin:
             # Leave room above the station for a complete Level/MAX panel below the HUD.
             moved = self._strategy_scroll(-1)
             return State.UPGRADE_STATS if moved is not None else State.FIND_RED_ICONS
-        context.strategy_scrolls = 0
-        context.strategy_stationary_count = 0
+        context.reset_station_scrolls()
         context.strategy_anchor = target.center
         context.target_viewport = context.viewport
         context.red_icons = [target]
@@ -1287,7 +1287,7 @@ class _HandlersMixin:
             return None
         if context.strategy_stationary_count >= 2:
             context.strategy_seek = False
-            context.strategy_scrolls = context.strategy_stationary_count = 0
+            context.reset_station_scrolls()
             return None
         edge_direction = -1 if context.gameplay_phase == GameplayPhase.FIRST else 1
         # Verify a possible endpoint before the sweep reverses away from it.
@@ -1313,7 +1313,7 @@ class _HandlersMixin:
                 and not context.strategy_reanchored):
             context.strategy_reanchored = True
             context.strategy_seek = True
-            context.strategy_scrolls = context.strategy_stationary_count = 0
+            context.reset_station_scrolls()
         return State.UPGRADE_STATS
 
     def _end_unlock_sequence(self, *, completed: bool) -> None:

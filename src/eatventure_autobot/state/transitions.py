@@ -451,7 +451,7 @@ def confirm_restaurant(context: FlowContext, start_visible: bool) -> bool:
     context.invalidate_viewport()
     context.gameplay_phase = GameplayPhase.FIRST
     context.strategy_seek = True
-    context.strategy_scrolls = context.strategy_stationary_count = 0
+    context.reset_station_scrolls()
     context.strategy_reanchored = False
     return True
 
@@ -519,7 +519,7 @@ def observe_station(context: FlowContext, panel: StationPanel) -> None:
     if context.gameplay_phase == GameplayPhase.FIRST:
         context.gameplay_phase = GameplayPhase.LAST
         context.strategy_seek = True
-        context.strategy_scrolls = context.strategy_stationary_count = 0
+        context.reset_station_scrolls()
     elif context.gameplay_phase == GameplayPhase.LAST:
         context.gameplay_phase = GameplayPhase.REVERSE_MIDDLE
     context.strategy_anchor = None
