@@ -36,6 +36,8 @@ from pathlib import Path
 
 from eatventure_autobot.domain.types import HsvGate, HsvRange, Point, Zone
 
+DEFAULT_STATION_MATCH_DISTANCE = 30
+
 
 @dataclass(frozen=True, slots=True)
 class PathsConfig:
@@ -121,7 +123,7 @@ class RedIconDetectionConfig:
         "RedIcon8",
         "RedIcon14",
     )
-    fast_min_distance: int = 30
+    fast_min_distance: int = DEFAULT_STATION_MATCH_DISTANCE
     nms_iou_threshold: float = 0.20
     offset: Point = (10, 10)
 
@@ -610,11 +612,21 @@ class ForbiddenZoneConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class StationLayout:
+    """An independently verified endpoint on a complete, top-relative restaurant board."""
+
+    title_template: str
+    stations: tuple[Point, ...]
+    first: Point | None = None
+    last: Point | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class StrategyConfig:
     # MAX/non-MAX and station positions validated with the recorded 360x780 fixtures.
     enabled: bool = True
     calibrated: bool = True
-    camera_edge_checks_first: bool = False
+    camera_edge_checks_first: bool = True  # False trusts the starting view after a confirmed Open.
     max_templates: tuple[str, ...] = ("stationMax", "stationMaxSmall", "stationMaxMedium")
     locked_template: str = "stationLocked"
     locked_threshold: float = 0.975  # native cash-gap controls score as low as0.97576
@@ -647,6 +659,10 @@ class StrategyConfig:
     # verify rounds are >= 86 + 50 = 136 ms apart (always a new frame); a target view itself takes
     # >= 90 ms, so the views get no added wait. Replay result: see ScrollConfig.
     target_observation_interval: float = 0.05
+    # Count from the first panel attached to FIRST. A MAX at the deadline takes the SECOND route.
+    first_station_timeout_seconds: float = 120.0
+    # Add a layout only when a recording independently identifies the endpoint's ordinal.
+    endpoint_layouts: tuple[StationLayout, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

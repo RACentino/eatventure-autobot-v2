@@ -7,6 +7,7 @@ via reset_run)."""
 from collections import deque
 from dataclasses import dataclass, field
 
+from eatventure_autobot.domain.config import StationLayout
 from eatventure_autobot.domain.state import GameplayPhase
 from eatventure_autobot.domain.types import MatchCandidate, Point
 
@@ -35,6 +36,25 @@ def _recent() -> deque[int]:
 
 
 @dataclass
+class StationSurvey:
+    """Station identities are coordinates relative to the verified top of this restaurant."""
+
+    stations: list[Point] = field(default_factory=list)
+    completed: set[Point] = field(default_factory=set)
+    authenticated: set[Point] = field(default_factory=set)
+    first: Point | None = None
+    selected: Point | None = None
+    first_started_at: float | None = None
+    bottom_verified: bool = False
+    reverse_refresh_used: bool = False
+    camera_y: int | None = None
+    short_drags: bool = False
+    open_layouts: tuple[StationLayout, ...] = ()
+    first_override: Point | None = None
+    last_override: Point | None = None
+
+
+@dataclass
 class FlowContext:
     gameplay_phase: GameplayPhase = GameplayPhase.FIRST
     viewport: int = 0
@@ -49,6 +69,10 @@ class FlowContext:
     strategy_waiting_liveness: bool = False
     strategy_unknown_panels: int = 0
     strategy_anchor: Point | None = None
+    first_station_deadline: float | None = field(default=None, kw_only=True)
+    first_station_deferred: bool = field(default=False, kw_only=True)
+    station_tapped: bool = field(default=False, kw_only=True)
+    survey: StationSurvey = field(default_factory=StationSurvey, kw_only=True)
     maxed_positions: set[Point] = field(default_factory=set)
     transition_pending: bool = False
     transition_departed: bool = False
@@ -170,14 +194,32 @@ class FlowContext:
             return
         self.successful_red_icon_rows.append(y)
 
+    def clear_station_target(self) -> None:
+        """Discard every clickable coordinate without losing the selected world station."""
+        self.station_tapped = False
+        self.strategy_anchor = self.target_viewport = self.upgrade_station_pos = None
+        self.red_icons.clear()
+        self.current_red_icon_index = 0
+
     def invalidate_viewport(self) -> None:
         self.viewport += 1
-        self.target_viewport = None
-        self.strategy_anchor = None
-        self.red_icons.clear()
+        self.clear_station_target()
+        self.survey.camera_y = None
+        self.strategy_seek = True
+        self.strategy_fresh_entry = 0
+        self.strategy_stationary_count = 0
         self.maxed_positions.clear()
-        self.upgrade_station_pos = None
         self.successful_red_icon_rows.clear()
+
+    def reset_restaurant(self) -> None:
+        self.survey = StationSurvey()
+        self.gameplay_phase = GameplayPhase.FIRST
+        self.first_station_deadline = None
+        self.first_station_deferred = False
+        self.strategy_unknown_panels = 0
+        self.reset_station_scrolls()
+        self.strategy_reanchored = False
+        self.invalidate_viewport()
 
     def reset_station_scrolls(self) -> None:
         self.strategy_scrolls = 0

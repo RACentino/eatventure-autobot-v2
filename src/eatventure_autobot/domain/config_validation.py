@@ -3,6 +3,7 @@ that used to live in a dataclass __post_init__ lives here instead, called explic
 constructs a config (see runtime/config_factory.py for the app's own construction path)."""
 
 from math import isfinite
+from sys import float_info
 
 from eatventure_autobot.domain.config import (
     BotConfig,
@@ -248,6 +249,11 @@ def validate_telegram(config: TelegramConfig) -> None:
 
 
 def _validate_strategy(config: StrategyConfig) -> None:
+    timeout = config.first_station_timeout_seconds
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not (
+        0 < timeout <= float_info.max
+    ):
+        raise ConfigError("strategy.first_station_timeout_seconds must be finite and > 0")
     _fraction("strategy.threshold", config.threshold)
     _fraction("strategy.locked_threshold", config.locked_threshold)
     _fraction("strategy.panel_threshold", config.panel_threshold)
@@ -262,6 +268,13 @@ def _validate_strategy(config: StrategyConfig) -> None:
         raise ConfigError("strategy.viewport_limit must be positive")
     if config.enabled and not config.calibrated:
         raise ConfigError("Strategy requires supervised MAX/non-MAX fixture calibration")
+    for layout in config.endpoint_layouts:
+        endpoints = [point for point in (layout.first, layout.last) if point is not None]
+        if (not layout.title_template.strip() or not endpoints
+                or len(set(layout.stations)) != len(layout.stations)
+                or not set(endpoints).issubset(layout.stations)
+                or (len(layout.stations) > 1 and layout.first == layout.last)):
+            raise ConfigError("Endpoint layout needs a title, unique stations and valid endpoints")
 
 
 def validate_bot_config(config: BotConfig) -> None:

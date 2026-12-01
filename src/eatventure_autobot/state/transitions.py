@@ -37,8 +37,10 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from eatventure_autobot.domain.config import (
+    DEFAULT_STATION_MATCH_DISTANCE,
     FlowTimingConfig,
     LevelTransitionConfig,
+    StationLayout,
     UpgradeStationConfig,
 )
 from eatventure_autobot.domain.state import GameplayPhase, State, StationPanel
@@ -448,11 +450,7 @@ def confirm_restaurant(context: FlowContext, start_visible: bool) -> bool:
     context.total_levels_completed += 1
     context.idle_scrolls = 0
     context.reset_search_cycle()
-    context.invalidate_viewport()
-    context.gameplay_phase = GameplayPhase.FIRST
-    context.strategy_seek = True
-    context.reset_station_scrolls()
-    context.strategy_reanchored = False
+    context.reset_restaurant()
     return True
 
 
@@ -476,50 +474,171 @@ def confirmed_station_targets(
     return targets
 
 
-def strategy_target(
-    context: FlowContext,
-    candidates: Iterable[MatchCandidate],
-    *,
-    viewport_width: int | None = None,
-) -> MatchCandidate | None:
-    remaining = [c for c in candidates if not any(
-        math.dist(c.center, point) < ROW_DEDUPE_DISTANCE for point in context.maxed_positions
-    )]
-    if not remaining:
+def station_order(points: Iterable[Point]) -> list[Point]:
+    """Read a row left to right. Template-center jitter is measured from the top of that row."""
+    by_height = sorted(points, key=lambda point: point[1])
+    ordered: list[Point] = []
+    start = 0
+    while start < len(by_height):
+        end = start + 1
+        row_end = by_height[start][1] + ROW_DEDUPE_DISTANCE
+        while end < len(by_height) and by_height[end][1] < row_end:
+            end += 1
+        ordered.extend(sorted(by_height[start:end]))
+        start = end
+    return ordered
+
+
+def _layout_endpoints(
+    layouts: tuple[StationLayout, ...], stations: list[Point], tolerance: float,
+) -> tuple[Point | None, Point | None]:
+    matches: list[tuple[Point | None, Point | None]] = []
+    for layout in layouts:
+        if len(layout.stations) != len(stations):
+            continue
+        positions: dict[Point, Point] = {}
+        for expected in layout.stations:
+            nearby = [point for point in stations if math.dist(expected, point) < tolerance]
+            if len(nearby) != 1:
+                break
+            positions[expected] = nearby[0]
+        if len(set(positions.values())) == len(stations):
+            matches.append((positions[layout.first] if layout.first is not None else None,
+                            positions[layout.last] if layout.last is not None else None))
+    return matches[0] if len(matches) == 1 else (None, None)
+
+
+def register_station_view(
+    context: FlowContext, candidates: Iterable[MatchCandidate], tolerance: float,
+) -> dict[Point, MatchCandidate]:
+    """Associate fresh detections with world positions. Only this view can supply click targets."""
+    survey = context.survey
+    visible: dict[Point, MatchCandidate] = {}
+    if survey.camera_y is None:
+        return visible
+    for candidate in candidates:
+        x, y = candidate.center
+        point = (x, y + survey.camera_y)
+        nearest = min(survey.stations, key=lambda known: math.dist(point, known), default=None)
+        if nearest is None or math.dist(nearest, point) >= tolerance:
+            survey.stations.append(point)
+            nearest = point
+        visible[nearest] = candidate
+    return visible
+
+
+def _after_last(context: FlowContext) -> GameplayPhase:
+    if context.first_station_deferred:
+        return GameplayPhase.FINISH_FIRST
+    return GameplayPhase.REVERSE_MIDDLE
+
+
+def _bottom_right(stations: list[Point], first: Point | None) -> Point:
+    bottom = max(y for _, y in stations)
+    eligible = [point for point in stations if point != first] or stations
+    # A late discovery or a FIRST override can leave FIRST alone on the lowest row.
+    if all(bottom - y >= ROW_DEDUPE_DISTANCE for _, y in eligible):
+        bottom = max(y for _, y in eligible)
+    return max(point for point in eligible if bottom - point[1] < ROW_DEDUPE_DISTANCE)
+
+
+def select_station(
+    context: FlowContext, tolerance: float = DEFAULT_STATION_MATCH_DISTANCE,
+) -> Point | None:
+    survey = context.survey
+    phase = context.gameplay_phase
+    previous = survey.selected
+    if previous is not None and phase not in (GameplayPhase.FIRST, GameplayPhase.LAST):
+        return previous
+    ordered = station_order(survey.stations)
+    if not ordered:
         return None
-    if context.gameplay_phase == GameplayPhase.LAST:
-        unbuilt = [c for c in remaining if not c.template_name.startswith("stationBuilt")]
-        last = unbuilt or remaining
-        right = max(c.center[0] for c in last)
-        column = [c for c in last if right - c.center[0] < ROW_DEDUPE_DISTANCE]
-        endpoint = max(column, key=lambda c: (c.center[1], c.center[0]))
-        # A lower terminal row can sit left of a middle counter in a narrow drive-through.
-        if viewport_width is not None and right * 2 < viewport_width:
-            bottom = max(c.center[1] for c in last)
-            if bottom - endpoint.center[1] >= ROW_PROXIMITY_DISTANCE:
-                row = [c for c in last if bottom - c.center[1] < ROW_DEDUPE_DISTANCE]
-                return max(row, key=lambda c: (c.center[0], c.center[1]))
-        return endpoint
-    reverse = context.gameplay_phase != GameplayPhase.FIRST
-    edge_y = (max if reverse else min)(c.center[1] for c in remaining)
-    edge = next(c for c in remaining if c.center[1] == edge_y)
-    row = [c for c in remaining if abs(c.center[1] - edge_y) < ROW_PROXIMITY_DISTANCE
-           and (c.template_name.startswith("stationBuilt")
-                == edge.template_name.startswith("stationBuilt")
-                or max(c.bounding_box.y_min, edge.bounding_box.y_min)
-                < min(c.bounding_box.y_max, edge.bounding_box.y_max))]
-    return (max if reverse else min)(row, key=lambda c: (c.center[0], c.center[1]))
+    if survey.open_layouts and survey.bottom_verified:
+        survey.first_override, survey.last_override = _layout_endpoints(
+            survey.open_layouts, survey.stations, tolerance,
+        )
+    if phase == GameplayPhase.FIRST:
+        # Reserving the provisional FIRST for LAST also makes FIRST depend on the full board.
+        if survey.first is None and not survey.bottom_verified and any(
+            layout.first is not None or (layout.last is not None and len(layout.stations) > 1
+                                         and math.dist(ordered[0], layout.last) < tolerance)
+            for layout in survey.open_layouts
+        ):
+            survey.selected = None
+        else:
+            survey.selected = survey.first or survey.first_override or next(
+                (point for point in ordered if point != survey.last_override), ordered[0],
+            )
+    elif phase == GameplayPhase.SECOND:
+        survey.selected = next((point for point in ordered if point != survey.first), None)
+        if survey.selected is None and survey.bottom_verified:
+            context.gameplay_phase = (GameplayPhase.ONLY_FIRST if context.first_station_deferred
+                                      else GameplayPhase.REVERSE_MIDDLE)
+            survey.selected = survey.first if survey.first not in survey.completed else None
+    elif phase == GameplayPhase.LAST:
+        if not survey.bottom_verified:
+            return None
+        last = survey.last_override
+        if last is None or (last == survey.first and len(ordered) > 1):
+            last = _bottom_right(ordered, survey.first)
+        if last in survey.completed:
+            context.gameplay_phase = _after_last(context)
+        else:
+            survey.selected = last
+    if context.gameplay_phase in (GameplayPhase.FINISH_FIRST, GameplayPhase.ONLY_FIRST):
+        survey.selected = survey.first
+    if context.gameplay_phase == GameplayPhase.REVERSE_MIDDLE:
+        if not survey.bottom_verified:
+            return None
+        survey.selected = next((p for p in reversed(ordered) if p not in survey.completed), None)
+    if previous is not None and previous != survey.selected:
+        context.clear_station_target()
+    return survey.selected
 
 
-def observe_station(context: FlowContext, panel: StationPanel) -> None:
-    if (panel != StationPanel.MAX or context.target_viewport != context.viewport
-            or context.strategy_anchor is None):
+def expire_first(context: FlowContext, now: float) -> bool:
+    survey = context.survey
+    if (context.gameplay_phase != GameplayPhase.FIRST or context.first_station_deadline is None
+            or now < context.first_station_deadline):
+        return False
+    context.gameplay_phase = GameplayPhase.SECOND
+    context.first_station_deferred = survey.first not in survey.completed
+    context.first_station_deadline = survey.selected = None
+    context.clear_station_target()
+    context.reset_station_scrolls()
+    return True
+
+
+def observe_station(
+    context: FlowContext, panel: StationPanel, captured_at: float, timeout: float,
+) -> None:
+    """The caller has verified the panel pointer against the station tapped in this viewport."""
+    survey = context.survey
+    selected = survey.selected
+    if (selected is None or not context.station_tapped
+            or context.target_viewport != context.viewport or context.strategy_anchor is None):
         return
-    context.maxed_positions.add(context.strategy_anchor)
-    if context.gameplay_phase == GameplayPhase.FIRST:
+    survey.authenticated.add(selected)
+    phase = context.gameplay_phase
+    if phase == GameplayPhase.FIRST and survey.first_started_at is None:
+        survey.first = selected
+        survey.first_started_at = captured_at
+        # Even a sub-tick positive window includes its opening frame.
+        context.first_station_deadline = max(captured_at + timeout,
+                                             math.nextafter(captured_at, math.inf))
+    if panel == StationPanel.MAX:
+        survey.completed.add(selected)
+        context.maxed_positions.add(context.strategy_anchor)
+    if expire_first(context, captured_at) or panel != StationPanel.MAX:
+        return
+    if phase in (GameplayPhase.FIRST, GameplayPhase.SECOND):
         context.gameplay_phase = GameplayPhase.LAST
-        context.strategy_seek = True
-        context.reset_station_scrolls()
-    elif context.gameplay_phase == GameplayPhase.LAST:
+        survey.bottom_verified = False
+    elif phase == GameplayPhase.LAST:
+        context.gameplay_phase = _after_last(context)
+    else:
+        context.first_station_deferred = False
         context.gameplay_phase = GameplayPhase.REVERSE_MIDDLE
-    context.strategy_anchor = None
+    context.first_station_deadline = survey.selected = None
+    context.clear_station_target()
+    context.reset_station_scrolls()

@@ -54,6 +54,7 @@ class InputController(Protocol):
         relative: bool = True,
         delay: float | None = None,
         check_forbidden: bool = True,
+        *, press_before: float | None = None,
     ) -> bool: ...
 
     def precise_click(
@@ -90,6 +91,7 @@ class InputController(Protocol):
         check_interval: float,
         interrupt_check: Callable[[], bool],
         relative: bool = True,
+        *, release_by: float | None = None,
     ) -> bool: ...
 
     def release_left_button(self) -> bool: ...

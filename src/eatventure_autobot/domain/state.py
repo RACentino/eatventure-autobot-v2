@@ -10,7 +10,10 @@ class PauseReason(Enum):
 
 class GameplayPhase(Enum):
     FIRST = "first"
+    SECOND = "second"
     LAST = "last"
+    FINISH_FIRST = "finish_first"
+    ONLY_FIRST = "only_first"
     REVERSE_MIDDLE = "reverse_middle"
 
 

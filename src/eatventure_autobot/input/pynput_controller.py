@@ -165,11 +165,13 @@ class PynputInputController:
         current = self.get_cursor_position()
         return abs(current[0] - x) <= tolerance and abs(current[1] - y) <= tolerance
 
-    def _left_down_at(self, x: int, y: int, duration: float | None) -> bool:
-        if not self._input_allowed():
-            return False
+    def _left_down_at(
+        self, x: int, y: int, duration: float | None, deadline: float | None = None,
+    ) -> bool:
         if not self._cursor_on_target(x, y):
             logger.warning("Cursor moved before mouse press at (%s, %s)", x, y)
+            return False
+        if not self._input_allowed() or (deadline is not None and time.monotonic() >= deadline):
             return False
         self._left_pressed = True  # A backend error can occur after sending the press.
         try:
@@ -178,6 +180,8 @@ class PynputInputController:
             self._best_effort_left_up()
             raise InputError(f"Mouse press failed at ({x}, {y}): {exc}") from exc
         wait_time = _clamped_duration(duration, self._timing.mouse_down_duration)
+        if deadline is not None:
+            wait_time = min(wait_time, deadline - time.monotonic())
         if wait_time > 0 and not self._wait(wait_time):
             self._best_effort_left_up()
             return False
@@ -193,9 +197,10 @@ class PynputInputController:
         return wait_time <= 0 or self._wait(wait_time)
 
     def _left_click_at(
-        self, x: int, y: int, down_duration: float | None = None, up_duration: float | None = None
+        self, x: int, y: int, down_duration: float | None = None, up_duration: float | None = None,
+        *, deadline: float | None = None,
     ) -> bool:
-        if not self._left_down_at(x, y, down_duration):
+        if not self._left_down_at(x, y, down_duration, deadline):
             return False
         released = False
         try:
@@ -220,6 +225,7 @@ class PynputInputController:
         relative: bool = True,
         delay: float | None = None,
         check_forbidden: bool = True,
+        *, press_before: float | None = None,
     ) -> bool:
         with self._lock:
             self._release_before_pointer_move()
@@ -228,7 +234,7 @@ class PynputInputController:
                 return False
             if not self._wait(self._timing.move_delay) or not self._hover_before_click():
                 return False
-            if not self._left_click_at(*position):
+            if not self._left_click_at(*position, deadline=press_before):
                 return False
             return self._wait(self._timing.click_delay if delay is None else delay)
 
@@ -297,6 +303,7 @@ class PynputInputController:
         check_interval: float,
         interrupt_check: Callable[[], bool],
         relative: bool = True,
+        *, release_by: float | None = None,
     ) -> bool:
         """Press and hold at (x, y), polling interrupt_check() every check_interval until it
         returns True or duration elapses, then release. Bails (returning False) if the cursor
@@ -307,26 +314,46 @@ class PynputInputController:
             position = self._resolve_screen_position(x, y, relative)
             if position is None or not self._set_cursor_pos(*position):
                 return False
-            if not self._wait(self._timing.move_delay) or not self._left_down_at(*position, 0.0):
+            if not self._wait(self._timing.move_delay):
                 return False
-            released = False
+            end = time.monotonic() + max(0.0, duration)
+            if release_by is not None:
+                end = min(end, release_by)
+            if time.monotonic() >= end:
+                return False
+
+            def release_if_pressed() -> None:
+                if self._left_pressed:
+                    self._best_effort_left_up()
+
+            # Native press acknowledgement and image matching can both block. Arm before
+            # submitting the press, and join before another gesture can acquire the input lock.
+            timer = threading.Timer(max(0.0, end - time.monotonic()), release_if_pressed)
+            timer.start()
+            late_ack = False
             try:
-                deadline = time.monotonic() + max(0.0, duration)
+                if not self._left_down_at(*position, 0.0, end):
+                    return False
+                late_ack = time.monotonic() >= end
+                if late_ack:
+                    return False
                 interval = max(0.001, check_interval)
-                while time.monotonic() < deadline:
-                    if not self._wait(min(interval, max(0.0, deadline - time.monotonic()))):
+                while (remaining := end - time.monotonic()) > 0:
+                    if not self._wait(min(interval, remaining)):
                         return False
-                    if not self._cursor_on_target(*position):
-                        logger.warning("Cursor moved during hold at %s; releasing", position)
-                        return False
-                    if not self.is_target_foreground():
+                    if time.monotonic() >= end:
+                        break
+                    if not self._cursor_on_target(*position) or not self.is_target_foreground():
                         return False
                     if interrupt_check():
                         break
-                released = self._left_up_at(*position, None)
-                return released
+                timer.cancel()
+                timer.join()
+                return not self._left_pressed or self._left_up_at(*position, None)
             finally:
-                if not released:
+                timer.cancel()
+                timer.join()
+                if late_ack or self._left_pressed:
                     self._best_effort_left_up()
 
     def drag(

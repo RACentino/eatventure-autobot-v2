@@ -14,7 +14,7 @@ import numpy as np
 from eatventure_autobot.domain.config import BotConfig
 from eatventure_autobot.domain.errors import CaptureError
 from eatventure_autobot.domain.protocols import InputController, Notifier
-from eatventure_autobot.domain.state import X_LOCKED_STATES, GameplayPhase, PauseReason, State
+from eatventure_autobot.domain.state import X_LOCKED_STATES, PauseReason, State
 from eatventure_autobot.domain.types import MatchCandidate, Point
 from eatventure_autobot.resilience.watchdog import StallWatchdog, WatchdogVerdict
 from eatventure_autobot.runtime._telemetry import _frame_thumbnail
@@ -32,6 +32,7 @@ _RECOVERY_TAIL_SECONDS = 5.0
 class _RecoveryMixin:
     # What this mixin reaches on self. EatventureBot.__init__ (bot.py) creates the attributes;
     # the methods live in bot.py or another mixin.
+    _asset_captured_at: float
     _clock: Callable[[], float]
     _close_check_seconds: float
     _close_last_pos: Point | None
@@ -95,6 +96,7 @@ class _RecoveryMixin:
         if now < self._close_level_lock_until or now < self._close_suppressed_until:
             return False, None
         frame = self._vision.capture()
+        self._asset_captured_at = self._clock()
         found = self._vision.find_close_buttons(frame)
         self._close_check_seconds += time.monotonic() - now
         if not found:
@@ -305,7 +307,6 @@ class _RecoveryMixin:
         minutes = (time.monotonic() - self._idle_started_at) / 60
         self._game_recovery_pending = True
         if launcher.relaunch(self._stop_requested):
-            context.gameplay_phase = GameplayPhase.FIRST
             context.relaunches += 1
             self._notifier.notify_game_relaunch(True, minutes)
             self._game_recovery_pending = (
