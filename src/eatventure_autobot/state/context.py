@@ -48,7 +48,6 @@ class StationSurvey:
     bottom_verified: bool = False
     reverse_refresh_used: bool = False
     camera_y: int | None = None
-    short_drags: bool = False
     open_layouts: tuple[StationLayout, ...] = ()
     first_override: Point | None = None
     last_override: Point | None = None

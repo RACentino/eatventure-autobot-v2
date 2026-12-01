@@ -33,7 +33,6 @@ _VIEWPORT_REQUIRED_STILL_SAMPLES = 2
 _VIEWPORT_MAX_PANEL_DISMISSALS = 2
 _VIEWPORT_FRESH_ENTRY_PROBES = 3
 _VIEWPORT_SAME_PANEL_IOU = 0.5
-_SHORT_DRAG_DIVISOR = 4  # The recorded Tapas jump retains overlap at a quarter step.
 _MIN_STATION_TARGET_Y = 300
 
 
@@ -1206,6 +1205,25 @@ class _HandlersMixin:
         self._sleep(self._config.level_transition.unlock_search_interval)
         return State.CONFIRM_RESTAURANT
 
+    def _station_scroll_dy(
+        self, before: np.ndarray, landing: np.ndarray,
+        intermediate: list[np.ndarray], direction: int,
+    ) -> int | None:
+        """Measure scenery motion, using a sampled frame if the endpoints lack overlap."""
+        direct = self._vision.station_pan(before, landing)
+        if direct is not None and direction * direct[1] < 0:
+            return direct[1]
+        for middle in intermediate:
+            if np.array_equal(before, middle) or np.array_equal(middle, landing):
+                continue
+            first = self._vision.station_pan(before, middle)
+            if first is None or direction * first[1] >= 0:
+                continue
+            second = self._vision.station_pan(middle, landing)
+            if second is not None and direction * second[1] < 0:
+                return first[1] + second[1]
+        return None
+
     def _strategy_scroll(
         self, direction: int, before: np.ndarray,
     ) -> tuple[bool, np.ndarray, np.ndarray, list[MatchCandidate]] | None:
@@ -1221,20 +1239,17 @@ class _HandlersMixin:
         if (camera_y is not None and reference is not None
                 and not self._vision.station_view_still(reference, before)):
             camera_y = None
-        short_drag = camera_y is not None and survey.short_drags
-        distance = round(scroll.pixel_step * scroll.distance_ratio)
-        if short_drag:
-            distance = max(1, distance // _SHORT_DRAG_DIVISOR)
-        destination = y - direction * distance
+        drag_dy = -direction * round(scroll.pixel_step * scroll.distance_ratio)
         stationary = self.context.strategy_stationary_count
         self.context.invalidate_viewport()
         self._strategy_target_frame = None
-        moved = self._input.drag(x, y, x, destination, duration=scroll.duration)
+        moved = self._input.drag(x, y, x, y + drag_dy, duration=scroll.duration)
         if not moved:
             return None
         self.context.strategy_scrolls += 1
-        logger.info("Station scroll %s (mouse drag %s): %s/%s gestures",
+        logger.info("Station scroll %s (mouse drag %s, dy=%+d px, duration=%s s): %s/%s gestures",
                     "down" if direction > 0 else "up", "up" if direction > 0 else "down",
+                    drag_dy, scroll.duration,
                     self.context.strategy_scroll_attempts, self._config.strategy.viewport_limit)
         interval = self._config.strategy.target_observation_interval
         # A frozen mirror can repeat the pre-drag view before the gesture becomes visible.
@@ -1242,6 +1257,7 @@ class _HandlersMixin:
                       + interval * (1 if scroll.interval_pause >= interval else 2))
         released = sampled_at = self._clock()
         previous = copy(self._vision.capture())
+        intermediate: list[np.ndarray] = []
         # A second unchanged upward drag can localize this very pair at the top.
         can_localize = (camera_y is not None or
                         (direction < 0 and stationary + 1 >= _VIEWPORT_REQUIRED_STILL_SAMPLES))
@@ -1268,6 +1284,8 @@ class _HandlersMixin:
             live_samples = live_samples + 1 if still_samples and not repeated else 0
             current_arrows = arrows
             if not repeated:
+                if camera_y is not None:
+                    intermediate.append(previous)
                 current_arrows = detect_arrows(current)
             confirmed = (flow.confirmed_station_targets(arrows, current_arrows)
                          if can_localize and still_samples else [])
@@ -1279,10 +1297,9 @@ class _HandlersMixin:
             early = bool(confirmed) and live_samples >= _VIEWPORT_REQUIRED_STILL_SAMPLES
             if still_samples >= _VIEWPORT_REQUIRED_STILL_SAMPLES and (calibrated or early):
                 still = self._vision.viewport_still(before, current)
-                shift = (self._vision.station_pan(before, current)
-                         if still is not True and camera_y is not None else None)
-                tracked = shift is not None and direction * shift[1] < 0
-                if not calibrated and (still is not False or not tracked):
+                shift_y = (self._station_scroll_dy(before, current, intermediate, direction)
+                           if still is not True and camera_y is not None else None)
+                if not calibrated and (still is not False or shift_y is None):
                     previous, arrows = copy(current), current_arrows
                     continue
                 self.context.stats_from_find = True
@@ -1290,15 +1307,10 @@ class _HandlersMixin:
                 if still is True:
                     survey.camera_y = camera_y
                     self.context.strategy_stationary_count = stationary
-                    if short_drag:
-                        survey.short_drags = False
-                elif camera_y is not None:
-                    if shift is not None and tracked:
-                        survey.camera_y = max(0, camera_y - shift[1])
-                    else:
-                        survey.short_drags = True
+                elif camera_y is not None and shift_y is not None:
+                    survey.camera_y = max(0, camera_y - shift_y)
                 self.context.strategy_seek = survey.camera_y is None
-                return still is not True or short_drag, previous, current, confirmed
+                return still is not True, previous, current, confirmed
             previous, arrows = copy(current), current_arrows
         raise _ViewportError("Station viewport did not settle; recalibrate scroll pauses")
 
