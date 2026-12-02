@@ -605,6 +605,8 @@ class _HandlersMixin:
             context.invalidate_viewport("panel_failed")
         else:
             action = "waiting for station evidence"
+            if context.strategy_unknown_panels == 2:  # this station's first wait: start its clock
+                survey.panel_wait_started = self._clock()
             survey.panel_wait_pose = (anchor, survey.selected[1] - anchor[1]
                                       if camera is None else camera)
             context.clear_station_target()
@@ -1363,6 +1365,7 @@ class _HandlersMixin:
     def _handle_strategy_find(self, frame: np.ndarray) -> State:
         context = self.context
         if context.survey.panel_wait_pose is not None:
+            self._strategy_health_thumb = None  # a bounded wait is not a stall; restart liveness
             ready = self._wait_for_station_panel(frame, context.survey.panel_wait_pose)
             return State.FIND_RED_ICONS if self._defer_first_if_due() else ready
         thumb = _frame_thumbnail(frame)
@@ -1404,12 +1407,30 @@ class _HandlersMixin:
             return State.FIND_RED_ICONS
 
     def _wait_for_station_panel(self, frame: np.ndarray, pose: tuple[Point, int]) -> State:
-        """Resume only on an owned card or a newly observed position for the same world station."""
+        """Resume on an owned card or a newly observed position for the same world station; the
+        unchanged position only once a re-tap is due, and re-survey the restaurant at the limit."""
         context = self.context
         survey = context.survey
+        strategy = self._config.strategy
+        if not self._sleep(strategy.target_observation_interval):
+            return State.FIND_RED_ICONS
+        now = self._clock()
+        if survey.panel_wait_started is None:
+            survey.panel_wait_started = now
+        waited = now - survey.panel_wait_started
+        if waited >= strategy.panel_wait_limit_seconds:
+            # ponytail: a station that never opens repeats this re-survey every ~2.5 min; upgrade
+            # to counting consecutive limits and relaunching the game if the log ever shows it.
+            logger.warning("Station %s showed no panel for %.1f s after %d attempts; "
+                           "re-surveying the restaurant", survey.selected, waited,
+                           context.strategy_unknown_panels)
+            context.reset_restaurant()
+            self._strategy_top_frame = self._strategy_target_frame = None
+            return State.FIND_RED_ICONS
+        # Re-taps of the unchanged spot are spaced one dwell apart across this station's failures.
+        retap = waited >= strategy.panel_retap_seconds * (context.strategy_unknown_panels - 1)
         reference = self._strategy_target_frame
-        if (not self._sleep(self._config.strategy.target_observation_interval)
-                or reference is None or survey.selected is None):
+        if reference is None or survey.selected is None:
             return State.FIND_RED_ICONS
         anchor, camera = pose
         shift = (0, 0) if self._vision.station_view_still(reference, frame) else (
@@ -1444,7 +1465,7 @@ class _HandlersMixin:
             candidates = []
             for target in self._strategy_targets(view):
                 x, y = target.center
-                if (math.dist(anchor, target.center) <= _POPUP_STILL_PX
+                if ((not retap and math.dist(anchor, target.center) <= _POPUP_STILL_PX)
                         or math.dist(projected, target.center) >= tolerance):
                     continue
                 nearby = [world for world in survey.stations
@@ -1463,6 +1484,9 @@ class _HandlersMixin:
             return State.FIND_RED_ICONS
         confirmed = flow.confirmed_station_targets(seen, changed_targets(fresh))
         if len(confirmed) == 1 and not self._defer_first_if_due():
+            if math.dist(anchor, confirmed[0].center) <= _POPUP_STILL_PX:
+                logger.info("Station %s unchanged after %.1f s; re-tapping",
+                            survey.selected, waited)
             survey.camera_y = camera
             survey.panel_wait_pose = None
             if (queued := self._queue_station(confirmed[0])) is not None:

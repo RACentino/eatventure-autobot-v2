@@ -47,6 +47,8 @@ _IDLE_PANEL_PADDING_PX = 30
 # how old its result may be before _device_available runs the adb calls itself again.
 _DEVICE_POLL_SECONDS = 1.0
 _DEVICE_SNAPSHOT_MAX_AGE = 2.5
+# Unexpected handler/resume failures auto-resume until this many arrive with no hold between them.
+_CRASH_LIMIT = 3
 
 
 # Names the state flow in effect. Bump it when the flow changes without a config change: the
@@ -118,6 +120,8 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         # Armed (not None) only while the bot is stopped after an environment self-stop and nobody
         # has restarted it since; see poll_resume.
         self._resume: _ResumeWatch | None = None
+        self._crash_streak = 0
+        self._crash_holds = -1  # holds_completed at the last unexpected failure
         self._stop_requested = stop_event or threading.Event()
         self._running = threading.Event()
         self._step_lock = threading.RLock()
@@ -326,6 +330,8 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
                 self._strategy_top_frame = self._strategy_target_frame = None
             else:
                 self.context.invalidate_viewport("resume")
+                # Re-tap fresh: a pre-stop evidence wait or sent unlock must not outlive the stop.
+                self.context.reset_station_interaction()
             self.context.strategy_waiting_liveness = False
             self.context.reset_station_scrolls()
             self._strategy_health_thumb = None
@@ -437,8 +443,11 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         except Exception:
             logger.exception("Stopping bot after an unexpected handler failure")
             self._report_self_stop("unexpected handler failure")
-            self.pause_reason = PauseReason.ERROR
+            retry = self._count_crash()
+            self.pause_reason = PauseReason.RECOVERY if retry else PauseReason.ERROR
             self.stop()
+            if retry:
+                self._arm_resume("unexpected handler failure")
             return False
         finally:
             self._step_lock.release()
@@ -483,11 +492,25 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
     # --- shared helpers -------------------------------------------------------------------
 
     def _disconnect(self) -> None:
+        if self.pause_reason != PauseReason.DISCONNECTED:
+            self._report_self_stop("device disconnected")
         self.pause_reason = PauseReason.DISCONNECTED
         self._game_recovery_pending = False
         self._resume = None
         self.stop()
         logger.warning("Device disconnected; manual resume required")
+
+    def _count_crash(self) -> bool:
+        """True = retry this unexpected failure; False = it is the _CRASH_LIMIT-th in a row with no
+        completed hold between, so stay stopped and keep the bug visible."""
+        holds = self.context.holds_completed
+        self._crash_streak = self._crash_streak + 1 if holds == self._crash_holds else 1
+        self._crash_holds = holds
+        if self._crash_streak < _CRASH_LIMIT:
+            return True
+        logger.error("%d unexpected failures with no completed hold between them; staying stopped",
+                     self._crash_streak)
+        return False
 
     def _recover_stalled_mirror(self) -> bool:
         """Only failed UI observations pay for an independent phone-progress check."""
@@ -545,6 +568,9 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
             connected = self._launcher.connected()
             foreground = (self._launcher.game_foreground()
                           if connected and self._launcher.package is not None else None)
+        if not connected and self._sleep(_DEVICE_POLL_SECONDS):
+            # A running bot re-checks once: one failed adb call latched a 5.6 h stop (2026-11-30).
+            connected = self._launcher.connected()
         if connected:
             self._phone_game_foreground = foreground
             if self.running and self._phone_game_foreground is False:

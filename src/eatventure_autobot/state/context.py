@@ -53,6 +53,7 @@ class StationSurvey:
     last_override: Point | None = None
     income_wait: Point | None = None  # Give a cash-locked station one stats and crate pass.
     panel_wait_pose: tuple[Point, int] | None = None  # Last tap and camera Y, for observation only.
+    panel_wait_started: float | None = None  # Clock at this station's first evidence wait.
     cash_unlock_sent: bool = False
 
 

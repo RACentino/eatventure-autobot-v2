@@ -147,7 +147,20 @@ class GameLauncher:
         return devices
 
     def connected(self) -> bool:
-        return self.identity is not None and self.identity in self._devices()
+        if self.identity is None:
+            return False
+        devices = self._devices()
+        if self.identity in devices:
+            return True
+        # An adb-server restart or USB re-enumeration renumbers transport_id; rebind by serial as
+        # select_device() would on Z. The mirror rebinds through _prepare_mirror on the next start.
+        same = [device for device in devices if device.serial == self.identity.serial]
+        if len(same) != 1:
+            return False
+        logger.warning("Device %s moved to adb transport %s; rebinding",
+                       same[0].serial, same[0].transport_id)
+        self.identity = same[0]
+        return True
 
     def restart_mirror(self, title: str, width: int, height: int,
                        cancelled: threading.Event) -> bool:

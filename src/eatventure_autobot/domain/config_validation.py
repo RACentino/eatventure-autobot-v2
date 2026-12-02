@@ -254,6 +254,10 @@ def _validate_strategy(config: StrategyConfig) -> None:
         0 < timeout <= float_info.max
     ):
         raise ConfigError("strategy.first_station_timeout_seconds must be finite and > 0")
+    retap, limit = config.panel_retap_seconds, config.panel_wait_limit_seconds
+    if not (isfinite(retap) and isfinite(limit) and 0 < retap < limit):
+        raise ConfigError("strategy.panel_retap_seconds must be finite, > 0 and below "
+                          "strategy.panel_wait_limit_seconds")
     _fraction("strategy.threshold", config.threshold)
     _fraction("strategy.locked_threshold", config.locked_threshold)
     _fraction("strategy.panel_threshold", config.panel_threshold)

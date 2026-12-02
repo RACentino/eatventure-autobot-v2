@@ -58,6 +58,7 @@ class ProgressLedger:
         self._clock, self._wall_clock = clock, wall_clock
         self._at, self._wall = clock(), wall_clock()
         self._saved_at = self._at
+        self._save_failing = False
         self.category = "manual"
         self.boost = BoostLevel.UNKNOWN
         self._closed = False
@@ -176,19 +177,30 @@ class ProgressLedger:
         self.save()
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary: str | None = None
+        """A failed write (drive unplugged, disk full) must not kill the bot: warn once per failing
+        streak and retry on the normal 5 s checkpoint cadence, not on every step."""
         try:
-            with tempfile.NamedTemporaryFile(mode="w", dir=self.path.parent, delete=False) as out:
-                temporary = out.name
-                json.dump(self.data, out, sort_keys=True, allow_nan=False)
-                out.flush()
-                os.fsync(out.fileno())
-            os.replace(temporary, self.path)
-            self._saved_at = self._clock()
-        finally:
-            if temporary is not None and os.path.exists(temporary):
-                os.unlink(temporary)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temporary: str | None = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", dir=self.path.parent, delete=False,
+                ) as out:
+                    temporary = out.name
+                    json.dump(self.data, out, sort_keys=True, allow_nan=False)
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.replace(temporary, self.path)
+            finally:
+                if temporary is not None and os.path.exists(temporary):
+                    os.unlink(temporary)
+        except OSError as exc:
+            if not self._save_failing:
+                logger.warning("Progress summary not saved (%s); the bot keeps running", exc)
+            self._save_failing = True
+        else:
+            self._save_failing = False
+        self._saved_at = self._clock()
 
     def close(self) -> None:
         if not self._closed:

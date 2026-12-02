@@ -78,9 +78,11 @@ class _ResumeMixin:
 
         def _bind_existing_mirror(self) -> bool: ...
 
+        def _count_crash(self) -> bool: ...
+
     def _arm_resume(self, reason: str) -> None:
         """Retry known environment or screen-observation failures. Manual/disconnected stops
-        remain latched; unexpected handler failures never call this path."""
+        remain latched; unexpected failures call it until _count_crash() says stop."""
         if self._manual_stop_requested.is_set() or self.pause_reason == PauseReason.DISCONNECTED:
             return
         if not self._device_available(force=True):
@@ -103,7 +105,7 @@ class _ResumeMixin:
         raise_window, the one focus change the bot makes on its own; with that off, only a window
         that is already in front is started. Shadow mode (enabled False): each check only logs
         whether it WOULD start the bot. Connected failures retry indefinitely with capped backoff.
-        Unexpected exceptions latch ERROR and cancel retries."""
+        Unexpected exceptions retry on the same backoff until _count_crash() latches ERROR."""
         watch = self._resume
         if self._progress is not None:
             self._progress.checkpoint()
@@ -129,6 +131,13 @@ class _ResumeMixin:
             logger.exception("Resume check failed")
             self._stop_requested.set()
             self._input.release_left_button()
+            if self._count_crash():  # retry on the watch's own capped backoff
+                watch.attempts += 1
+                watch.check_at = now + min(_RESUME_MAX_BACKOFF_SECONDS,
+                                           self._config.resume.check_seconds
+                                           * 2 ** min(watch.attempts, 20))
+                self._resume, self.pause_reason = watch, PauseReason.RECOVERY
+                return
             self._resume = None
             self.pause_reason = PauseReason.ERROR
             if self._progress is not None:
