@@ -50,12 +50,6 @@ class WindowConfig:
     width: int = 360
     height: int = 780
     debug: bool = False
-    # v1 gated a Windows-GDI debug overlay (ForbiddenAreaOverlay) on this flag: semi-transparent
-    # red rectangles drawn over the configured forbidden click zones, for visually verifying them
-    # against the live window. Deliberately not ported — it's cosmetic, off by default in v1, and
-    # would require new per-platform compositing code in the capture layer for a debug-only tool.
-    # The field itself is kept as a config value; no behavior is currently wired to it.
-    show_forbidden_area: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +61,11 @@ class ScrcpyRecoveryConfig:
     # cost every empty box pass ~1.5% of run time. red_icon_delay is legacy-mode only.
     red_icon_delay: float = 0.0
     box_delay: float = 0.0
+    # An empty crate pass re-captured and re-ran the New Level, footer and crate scans at once
+    # (box_delay 0 made the "recovery" rescan immediate): 678 of 943 passes on 2026-12-02, each
+    # one capture + 3 scans. Crates persist, so the next pass sees what this one missed. True
+    # restores the rescan.
+    box_rescan: bool = False
     # The second look before a hold is released must be a different frame (a false release costs
     # a full re-acquire): F max 123 - hold miss-check minimum 40 = 83 -> 0.084.
     upgrade_delay: float = 0.084
@@ -75,15 +74,10 @@ class ScrcpyRecoveryConfig:
     # The red-X pre-check before it (>= 15 ms) is extra margin. Also covers the dismissal close
     # (max 178 ms) in _dismiss_station_panel.
     action_settle_delay: float = 0.27
-    # 0 disables the probe: each probe scan costs ~98 ms (station match), an early exit needs three
-    # scans, and the last scan can overrun the deadline, so a 0.27 s plain sleep is faster.
-    popup_probe_interval: float = 0.0
-    popup_early_exit: bool = True
 
 
 @dataclass(frozen=True, slots=True)
 class ThresholdConfig:
-    match: float = 0.98
     red_icon: float = 0.93
     new_level_red_icon: float = 0.942
     stats_red_icon: float = 0.943
@@ -348,6 +342,20 @@ class StatsUpgradeConfig:
     # 2 x the measured max: only a panel that never opens waits it out, and a short deadline would
     # skip a whole burst.
     panel_ready_timeout: float = 0.5
+    # Early stop (owner ruling 2026-12-02): the burst ends once the upgrade button has stopped
+    # looking affordable on 2 checks in a row; click_duration stays the cap. The 2026-12-01/02
+    # burst probe saw the button stop reading affordable by 1.07 s in 17 of 20 bursts.
+    early_stop: bool = True
+    # One partial capture between taps per check: 0.1 s ends the burst within ~0.2 s of the button
+    # greying and costs about one tap in twenty.
+    early_stop_check_interval: float = 0.1
+    # The button's text-free band (inclusive bounds), above the price digits: stats_upgrade_pos
+    # itself sits on the price text (white on the affordable button, red on the grey one). On the
+    # tests/fixtures/timing stats frames the band reads affordable S 180 / V 255 (blue),
+    # unaffordable S 0 / V 204 (grey), all purchased S 0 / V 255 (white).
+    affordable_zone: Zone = Zone(298, 317, 292, 297)
+    # Any hue; S >= 100 passes only the blue button, V >= 230 also rejects the grey one.
+    affordable_hsv: HsvGate = HsvGate((HsvRange((0, 100, 230), (179, 255, 255)),), 0.5)
 
 
 @dataclass(frozen=True, slots=True)
@@ -526,12 +534,10 @@ class ResumeConfig:
     # so 1.0 is the fastest that does anything; a check's window query costs ~3 ms (0.3% duty).
     check_seconds: float = 1.0
     # No key press and no cursor movement for this long before the bot may start itself: it never
-    # takes the mouse from someone who is at the PC. Not measurable: a human-factors choice. It
-    # costs nothing unattended (the last input is long past, so the first check resumes); it only
-    # delays a resume while someone recently used the PC. 60 s counts reading as present.
+    # takes the mouse from someone who is at the PC. Not measurable: a human-factors choice. The
+    # count starts at the stop (_arm_resume records it as the last activity), so every auto-resume
+    # waits at least this long, unattended or not. 60 s counts reading as present.
     idle_seconds: float = 60.0
-    # Deprecated compatibility field; recoverable failures now retry indefinitely.
-    max_attempts: int = 0
     # Bring the game window to the front when the PC has been idle for idle_seconds and the window
     # is not already ready (another app has the focus). Skipped while the session is locked.
     # False keeps the old rule: only start a window that is already in front.
@@ -658,6 +664,11 @@ class StrategyConfig:
     # station for a while: bot.log 2026-12-02, 7 unlocks, taps 8.1-20.5 s after the unlock opened
     # nothing, taps at 26.5 and 36.6 s worked. 2 x the slowest success (36.6 s) -> 75.0.
     unknown_panel_reset_seconds: float = 75.0
+    # Camera-localization errors on a live screen (panel did not close, gesture limit, camera did
+    # not settle, sweep exhausted, station unobservable) use the same in-flow reset and window
+    # instead of an immediate self-stop, which cost ~62 s each (resume idle counts from the stop).
+    # False restores the immediate self-stop.
+    viewport_error_reset: bool = True
 
 
 @dataclass(frozen=True, slots=True)

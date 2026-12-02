@@ -823,6 +823,20 @@ class GameVision:
         return any(candidate.center == self._config.click_targets.stats_upgrade_close_pos
                    for candidate in self.find_close_buttons(frame))
 
+    def stats_upgrade_affordable(self, frame: np.ndarray) -> bool:
+        """The stats panel's upgrade button still reads affordable: its text-free band
+        (StatsUpgradeConfig.affordable_zone) inside affordable_hsv. Grey (cash ran out) and white
+        (all purchased, or another popup over it) read False, as does a frame too short for it."""
+        config = self._config.stats_upgrade
+        zone = config.affordable_zone
+        bottom = zone.y_min + 1 if zone.y_max is None else zone.y_max + 1
+        patch = frame[zone.y_min:bottom, zone.x_min:zone.x_max + 1]
+        if patch.shape[0] < bottom - zone.y_min or patch.size == 0:
+            return False
+        gate = config.affordable_hsv
+        mask = hsv_ranges_mask(cv2.cvtColor(patch, cv2.COLOR_BGR2HSV), gate.ranges)
+        return cv2.countNonZero(mask) / mask.size >= gate.min_match_ratio
+
     def find_red_icons(
         self, frame: np.ndarray, force_normal_mode: bool = False,
         *, search_region: BoundingBox | None = None,

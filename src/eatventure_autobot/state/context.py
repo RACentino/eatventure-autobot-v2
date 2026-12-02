@@ -75,7 +75,6 @@ class FlowContext:
     new_level_red_icon_verified: bool = False
     wait_for_unlock_attempts: int = 0
     total_levels_completed: int = 0
-    current_level_start_time: float | None = None
     # Tallies for the periodic metrics line. Like total_levels_completed they are never reset.
     holds_completed: int = 0
     boxes_opened_total: int = 0
@@ -95,49 +94,37 @@ class FlowContext:
     # post-scroll scan opened (the number that says whether the extra scan earns its time).
     stats_checks: int = 0
     stats_hits: int = 0
+    # Stats bursts ended by the early stop (StatsUpgradeConfig.early_stop), and how long each
+    # finished burst tapped in ms (the last 500).
+    stats_early: int = 0
+    stats_burst_ms: deque[int] = field(default_factory=_recent)
     post_scroll_boxes: int = 0
     stall_alerts: int = 0  # times the idle-scroll stall alert fired
-    # Popup-latency probe (EatventureBot._settle_and_watch, diagnostics only): ms from the red-icon
-    # click's return to the first scan that showed the station popup (the last 500), how many
-    # settles saw it, and how many never did (a locked station shows `unlock` instead).
-    popup_ms: deque[int] = field(default_factory=_recent)
-    popup_seen: int = 0
-    popup_never: int = 0
-    # popup_early: settles that ended before the deadline because the popup had appeared after the
-    # click and held still (ScrcpyRecoveryConfig.popup_early_exit). check_unlock_clicks:
     # CHECK_UNLOCK entries whose `unlock` click landed (sizes the unlock_settle_delay after it).
-    popup_early: int = 0
     check_unlock_clicks: int = 0
-    # Why a seen popup still ran the full settle (diagnostics only, same probe): popup_stale = it
-    # was already on screen at the first scan and every scan after, popup_moving = it appeared after
-    # the click but never held still twice in a row. popup_moving_px keeps the smallest scan-to-scan
-    # jump of each moving settle (the last 500): a 3 px jitter is a tolerance problem, 40 px is not.
-    popup_stale: int = 0
-    popup_moving: int = 0
-    popup_moving_px: deque[int] = field(default_factory=_recent)
     # Milliseconds between consecutive OPEN_BOXES captures (the last 500): the time crates, which
     # last under 3 s, can come and go unseen. Diagnostics only.
     box_gap_ms: deque[int] = field(default_factory=_recent)
     # New Level attempts (diagnostics only): nl_route identifies renovation confirmation
     # ("footer") or the new restaurant's initial Open/Unlock sequence ("open").
-    # nl_attempts / nl_done the finished sequences and the completions per route. unlock_ms is when
-    # the Unlock dialog first showed during the first try's settle (the last 500), unlock_never how
-    # many first tries never showed it; nl_greyed_exits the sequences cut short on a greyed button.
+    # nl_attempts / nl_done the finished sequences and the completions per route; nl_greyed_exits
+    # the sequences cut short on a greyed button.
     nl_route: str | None = None
     nl_attempts: dict[str, int] = field(default_factory=dict)
     nl_done: dict[str, int] = field(default_factory=dict)
-    unlock_ms: deque[int] = field(default_factory=_recent)
-    unlock_never: int = 0
     nl_greyed_exits: int = 0
     # Hold outcome tallies (diagnostics only): a hold that ran to click_hold_max_duration means cash
     # was not the limit; one cut short by the popup vanishing means it was. nl_unlock_miss counts
     # new-level attempts that exhausted WAIT_FOR_UNLOCK without finding the unlock button.
     holds_capped: int = 0
     hold_seconds_total: float = 0.0
+    # Hold seconds spent pressing a greyed (LOCKED) station, i.e. waiting for income: how much of
+    # HOLD is cash-gated rather than bot-limited.
+    hold_grey_seconds: float = 0.0
     nl_unlock_miss: int = 0
     # Level breakdown (diagnostics only, see EatventureBot._report_level_completion): the tallies at
     # the level's start and at its first New Level sighting (None until one happens). Never reset
-    # by stop(): running seconds do not grow while stopped, which current_level_start_time's do.
+    # by stop(): running seconds do not grow while stopped.
     level_start_mark: LevelMark = field(default_factory=LevelMark)
     nl_first_mark: LevelMark | None = None
     # Dead-game recovery (see EatventureBot._relaunch_game): adb relaunches sent / that failed.
@@ -193,17 +180,10 @@ class FlowContext:
         self.stats_from_find = False
         self.scan_boxes_after_scroll = False
 
-    def refund_attempt(self) -> None:
-        """Undo the attempt the same-state return is about to be charged for: step() adds one
-        whenever a handler returns its own state, so a handler that bails before its search
-        actually ran (v1 retries those without consuming an attempt) calls this to net out."""
-        self.state_attempt -= 1
-
     def reset_run(self) -> None:
         """The fuller reset applied when the bot stops, matching v1's stop(). Deliberately leaves
-        upgrade_station_counter (the stats cadence), successful_red_icon_rows,
-        total_levels_completed and current_level_start_time alone: v1 carries all four across a
-        stop/restart, so stopped time counts toward the next reported level duration. The
+        upgrade_station_counter (the stats cadence), successful_red_icon_rows and
+        total_levels_completed alone: v1 carries all three across a stop/restart. The
         metrics tallies (holds_completed, boxes_opened_total, box_guard_trips, stall_alerts) are
         v2-only and persist likewise; idle_scrolls (a streak, not a tally) is cleared."""
         self.reset_search_cycle()

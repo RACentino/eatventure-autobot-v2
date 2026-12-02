@@ -339,8 +339,6 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
             self._last_box_scan_at = None  # a gap that spans a stop is not a scan cadence
             self._started_at = self._last_metrics_at = time.monotonic()
             self.context.state_attempt = 1
-            if self.context.current_level_start_time is None:
-                self.context.current_level_start_time = time.monotonic()
             self._notifier.notify_bot_started()
             return True
 
@@ -511,8 +509,8 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
 
     def _reset_station_search(self) -> None:
         """The context resets of stop() + start(report=False), without stopping: no idle wait, no
-        alert. Used when a station's panel stayed UNKNOWN; _observe_strategy_panel has already
-        invalidated the viewport before raising."""
+        alert. Used when a station's panel stayed UNKNOWN or localization failed on a live screen;
+        the raiser has already invalidated the viewport."""
         self._input.release_left_button()
         self.context.reset_run()
         self.context.transition_pending = False
@@ -578,8 +576,10 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
             connected = self._launcher.connected()
             foreground = (self._launcher.game_foreground()
                           if connected and self._launcher.package is not None else None)
-        if not connected and self._sleep(_DEVICE_POLL_SECONDS):
-            # A running bot re-checks once: one failed adb call latched a 5.6 h stop (2026-11-30).
+        # One re-check before calling it a disconnect: one failed adb call latched a 5.6 h stop
+        # (2026-11-30). Not _sleep(): while stopped (resume polls) _stop_requested is set, so that
+        # would skip the re-check and latch DISCONNECTED (manual Z) on a single failed call.
+        if not connected and not self._device_poller_closed.wait(_DEVICE_POLL_SECONDS):
             connected = self._launcher.connected()
         if connected:
             self._phone_game_foreground = foreground

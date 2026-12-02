@@ -6,7 +6,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from threading import Event
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
@@ -23,9 +23,9 @@ from eatventure_autobot.state.context import FlowContext, LevelMark
 
 logger = logging.getLogger("eatventure_autobot.runtime.bot")
 
-# Two consecutive scans of the station popup this close (px) count as "has stopped moving"
-# (ScrcpyRecoveryConfig.popup_early_exit). The matcher reports whole-pixel positions, so a settled
-# panel reads 0; 2 only absorbs a single sub-pixel rounding flip.
+# Two verification reads of the upgrade control this close (px) count as "has not moved"
+# (_verify_upgrade_station). The matcher reports whole-pixel positions, so a settled panel reads 0;
+# 2 only absorbs a single sub-pixel rounding flip.
 _POPUP_STILL_PX = 2.0
 _VIEWPORT_MAX_SETTLE_SAMPLES = 12
 _VIEWPORT_REQUIRED_STILL_SAMPLES = 2
@@ -40,8 +40,9 @@ class _ViewportError(ObservationError):
 
 
 class _StationSearchReset(ObservationError):
-    """A station panel stayed UNKNOWN: _run_state_handler resets the search without stopping. If it
-    ever escapes that handler, step() treats it as the plain ObservationError it subclasses."""
+    """A station panel stayed UNKNOWN, or camera localization failed on a live screen:
+    _run_state_handler resets the search without stopping. If it ever escapes that handler, step()
+    treats it as the plain ObservationError it subclasses."""
 
 
 class _HandlersMixin:
@@ -93,9 +94,6 @@ class _HandlersMixin:
         def _record_box_scan(self) -> None:
             ...
 
-        def _record_popup_seen(self, milliseconds: int) -> None:
-            ...
-
         def _is_clickable(self, point: Point) -> bool:
             ...
 
@@ -123,106 +121,6 @@ class _HandlersMixin:
         def _device_available(self, *, force: bool = False) -> bool: ...
 
         def _recover_stalled_mirror(self) -> bool: ...
-
-    def _settle_and_watch(self, duration: float) -> bool:
-        """_sleep(duration) that also notes when the popup the last click opened first shows (tally
-        in the metrics line). It clicks nothing and never raises: any trouble just stops the looking
-        and sleeps the rest.
-        With popup_early_exit it may end BEFORE the deadline, only when the popup is fresh and
-        still: some scan since the click saw no popup (so it did not predate the click) and the
-        station match then sat at the same spot on two consecutive scans (so it stopped moving).
-        Anything else, including a popup already up on the first scan, runs the full `duration`.
-        ponytail: watches for the station popup only, so a locked station (which shows `unlock`)
-        counts as never seen; the last scan can run one capture past the deadline."""
-        config = self._config.scrcpy_recovery
-        interval = config.popup_probe_interval
-        if interval <= 0 or duration <= 0:
-            return self._sleep(duration)
-        started = self._clock()
-        deadline = started + duration
-        watching = True
-        seen = False
-        fresh = False  # a scan since the click showed no popup
-        last: Point | None = None  # where the previous scan saw it, None once it was missing
-        closest: float | None = None  # the smallest scan-to-scan jump seen, for the moving tally
-        while (remaining := deadline - self._clock()) > 0:
-            if watching:
-                try:
-                    frame = self._vision.capture(
-                        max_y=self._config.capture_regions.upgrade_station_search_y
-                    )
-                    best = self._vision.find_upgrade_station(frame).best
-                    if best is None:
-                        fresh, last = True, None
-                    else:
-                        if not seen:
-                            seen = True
-                            self._record_popup_seen(round(1000 * (self._clock() - started)))
-                        jump = None if last is None else math.dist(last, best.center)
-                        if not config.popup_early_exit:
-                            watching = False
-                        elif fresh and jump is not None and jump <= _POPUP_STILL_PX:
-                            self.context.popup_early += 1
-                            return True
-                        else:
-                            if jump is not None and (closest is None or jump < closest):
-                                closest = jump
-                            last = best.center
-                except Exception:
-                    logger.debug("Popup probe stopped", exc_info=True)
-                    watching = False
-                remaining = deadline - self._clock()
-            nap = min(interval, remaining) if watching else remaining
-            if nap > 0 and not self._sleep(nap):
-                return False
-        context = self.context
-        if not seen and watching:
-            context.popup_never += 1
-        elif seen and watching:  # popup_early_exit is on here (off would have stopped watching)
-            # The popup showed but the settle still ran in full. Already up from the first scan on:
-            # stale (nothing the click did). Appeared after the click but never held still twice
-            # in a row: moving, with how close two scans came (a few px = tolerance, tens = real).
-            if not fresh:
-                context.popup_stale += 1
-            else:
-                context.popup_moving += 1
-                if closest is not None:
-                    context.popup_moving_px.append(round(closest))
-        return True
-
-    def _settle_and_time_unlock(self, duration: float) -> bool:
-        """_sleep(duration) that also notes when the Unlock dialog first shows (unlock_ms in the
-        metrics line), to learn how much of WAIT_FOR_UNLOCK's blind settle is needed. Log-only: it
-        clicks nothing, ends at the same deadline, and never raises (trouble just stops the looking
-        and sleeps the rest). "Shows" = the raw best `unlock` match reaches greyed_unlock_min_conf,
-        which a greyed and an enabled button both do; a first try that never gets there is
-        unlock_never (the dialog did not open, or the screen is something else).
-        ponytail: the early exit waits for these numbers; upgrade path: end the settle at the first
-        sighting once unlock_ms p95 is well under focus_settle_delay."""
-        interval = self._config.scrcpy_recovery.popup_probe_interval
-        if interval <= 0 or duration <= 0:
-            return self._sleep(duration)
-        started = self._clock()
-        deadline = started + duration
-        floor = self._config.level_transition.greyed_unlock_min_conf
-        watching = True
-        while (remaining := deadline - self._clock()) > 0:
-            if watching:
-                try:
-                    seen = self._vision.unlock_near_miss(self._vision.capture())
-                    if seen is not None and seen.confidence >= floor:
-                        watching = False
-                        self.context.unlock_ms.append(round(1000 * (self._clock() - started)))
-                except Exception:
-                    logger.debug("Unlock probe stopped", exc_info=True)
-                    watching = False  # a broken probe has no verdict: no sighting, no unlock_never
-                remaining = deadline - self._clock()
-            nap = min(interval, remaining) if watching else remaining
-            if nap > 0 and not self._sleep(nap):
-                return False
-        if watching:
-            self.context.unlock_never += 1
-        return True
 
     def _capture_first_asset_frame(self, max_y: int) -> np.ndarray:
         """Reuse the popup scan only on a handler's first read before input or a wait."""
@@ -305,7 +203,7 @@ class _HandlersMixin:
         return flow.decide_click_red_icon(self.context, self._input.click(x, y))
 
     def _handle_check_unlock(self) -> State:
-        if not self._settle_and_watch(self._config.scrcpy_recovery.action_settle_delay):
+        if not self._sleep(self._config.scrcpy_recovery.action_settle_delay):
             return State.CHECK_UNLOCK
         frame = self._vision.capture(max_y=self._config.capture_regions.max_search_y)
         region = None
@@ -435,10 +333,10 @@ class _HandlersMixin:
         return panel
 
     def _unknown_reset_allowed(self) -> bool:
-        """In-flow reset (no stop) until one episode of UNKNOWN panels has lasted
-        strategy.unknown_panel_reset_seconds; then the self-stop + auto-resume takes over and the
-        episode ends. A completed hold, or a gap longer than the window since the last reset,
-        starts a new episode."""
+        """In-flow reset (no stop) until one episode of UNKNOWN panels or live-screen viewport
+        errors has lasted strategy.unknown_panel_reset_seconds; then the self-stop + auto-resume
+        takes over and the episode ends. A completed hold, or a gap longer than the window since
+        the last reset, starts a new episode."""
         now, holds = self._clock(), self.context.holds_completed
         window = self._config.strategy.unknown_panel_reset_seconds
         streak = self._unknown_streak
@@ -504,8 +402,9 @@ class _HandlersMixin:
 
     def _station_seen_near(
         self, frame: np.ndarray, threshold: float, position: Point,
-    ) -> bool:
-        """Check the current frame at the relaxed verification threshold.
+    ) -> Literal["match", "grey"] | None:
+        """Check the current frame at the relaxed verification threshold. Truthy while the hold
+        should go on: "match" (the control is there) or "grey" (LOCKED, waiting for income).
 
         A match is only accepted if it's near `position` (the position we're actually holding).
         Live-verified this matters: at the relaxed threshold, once the real station's popup
@@ -526,47 +425,60 @@ class _HandlersMixin:
             dx = abs(result.best.center[0] - position[0])
             dy = abs(result.best.center[1] - position[1])
             box = result.best.bounding_box
-            return (dx <= tolerance and dy <= tolerance and (
+            near = (dx <= tolerance and dy <= tolerance and (
                 not self._config.strategy.enabled or (
                     box.x_min <= position[0] < box.x_max and box.y_min <= position[1] < box.y_max
                 )
             ))
+            return "match" if near else None
         # A held upgrade resumes when income arrives; grey is not a vanished control.
         if (
             not self._config.strategy.enabled
             or self._vision.station_panel(frame, held_position=position) != StationPanel.LOCKED
         ):
-            return False
+            return None
         # Release before the next stats action; the existing flow opens free worker crates too.
-        return not self._vision.stats_icon_seen(frame)
+        return None if self._vision.stats_icon_seen(frame) else "grey"
 
     def _make_disappearance_check(
         self, threshold: float, position: Point, required_misses: int
     ) -> Callable[[], bool]:
         """Requires `required_misses` CONSECUTIVE misses before treating the station as gone —
-        debounces a single flaky/transient miss so a real hold isn't cut short by one bad frame."""
+        debounces a single flaky/transient miss so a real hold isn't cut short by one bad frame.
+        Also adds the time between checks spent on a greyed (LOCKED) station to
+        context.hold_grey_seconds (hold_grey_s in the metrics line): the hold waiting for income."""
         misses = 0
-        visible_view: tuple[np.ndarray, bool] | None = None
+        visible_view: tuple[np.ndarray, bool, bool] | None = None  # frame, fast mode, grey
+        grey = False  # the latest verdict was "grey"
+        last_check: float | None = None
 
         def station_seen() -> bool:
-            nonlocal visible_view
+            nonlocal visible_view, grey
             frame = self._vision.capture(
                 max_y=self._config.capture_regions.upgrade_station_search_y,
             )
             if not self._config.strategy.enabled:
-                return self._station_seen_near(frame, threshold, position)
+                verdict = self._station_seen_near(frame, threshold, position)
+                grey = verdict == "grey"
+                return verdict is not None
             fast_mode = self._vision.fast_red_icon_mode
             if (visible_view is not None and visible_view[1] == fast_mode
                     and visible_view[0].dtype == frame.dtype
                     and np.array_equal(visible_view[0], frame)):
+                grey = visible_view[2]
                 return True
-            found = self._station_seen_near(frame, threshold, position)
+            verdict = self._station_seen_near(frame, threshold, position)
+            grey = verdict == "grey"
             # Keep one verified view per hold. Copy it because captures can reuse their buffer.
-            visible_view = (frame.copy(), fast_mode) if found else None
-            return found
+            visible_view = (frame.copy(), fast_mode, grey) if verdict is not None else None
+            return verdict is not None
 
         def check() -> bool:
-            nonlocal misses
+            nonlocal misses, last_check
+            now = self._clock()
+            if grey and last_check is not None:
+                self.context.hold_grey_seconds += now - last_check
+            last_check = now
             if not self._device_available():
                 return True
             gone = not station_seen() and (
@@ -612,6 +524,7 @@ class _HandlersMixin:
             # already open and covers that banner, so the protection is a false positive for
             # this one call — bypass it rather than shrinking the zones or moving this
             # confirmed-correct click target.
+            burst_started = self._clock()
             if self._input.spam_click_at(
                 *targets.stats_upgrade_pos,
                 self._config.stats_upgrade.click_duration,
@@ -619,13 +532,41 @@ class _HandlersMixin:
                 down_duration=self._config.stats_upgrade.mouse_down_duration,
                 up_duration=self._config.stats_upgrade.mouse_up_duration,
                 check_forbidden=False,
+                stop_when=self._stats_burst_stop(),
             ):
+                self.context.stats_burst_ms.append(round(1000 * (self._clock() - burst_started)))
                 self._click_idle()
             else:
                 logger.warning("Stats upgrade spam-click failed at %s", targets.stats_upgrade_pos)
         return flow.decide_upgrade_stats(
             self.context, flow.StatsIconObservation(False, True, from_find)
         )
+
+    def _stats_burst_stop(self) -> Callable[[], bool] | None:
+        """The burst's early stop (StatsUpgradeConfig.early_stop): at most one partial capture per
+        early_stop_check_interval, and True once the upgrade button has read not-affordable on two
+        checks in a row (one odd frame never ends a burst)."""
+        config = self._config.stats_upgrade
+        if not config.early_stop:
+            return None
+        max_y = (config.affordable_zone.y_max or 0) + 1
+        next_check = self._clock()
+        misses = 0
+
+        def stop() -> bool:
+            nonlocal next_check, misses
+            now = self._clock()
+            if now < next_check:
+                return False
+            next_check = now + config.early_stop_check_interval
+            frame = self._vision.capture(max_y=max_y)
+            misses = 0 if self._vision.stats_upgrade_affordable(frame) else misses + 1
+            if misses < 2:
+                return False
+            self.context.stats_early += 1
+            return True
+
+        return stop
 
     def _wait_for_stats_panel(self) -> bool:
         deadline = self._clock() + self._config.stats_upgrade.panel_ready_timeout
@@ -658,9 +599,8 @@ class _HandlersMixin:
 
         # These crates come from purchases already made. Station spending is gated earlier.
         boxes = [] if new_level else self._vision.find_boxes(frame)
-        if not new_level and not boxes and self._scrcpy_recovery(
-            self._config.scrcpy_recovery.box_delay
-        ):
+        if (not new_level and not boxes and self._config.scrcpy_recovery.box_rescan
+                and self._scrcpy_recovery(self._config.scrcpy_recovery.box_delay)):
             frame = self._vision.capture(max_y=box_search_y)
             new_level = self._vision.find_new_level_button(frame).found
             if not new_level:
@@ -912,13 +852,7 @@ class _HandlersMixin:
 
     def _handle_wait_for_unlock(self) -> State:
         level = self._config.level_transition
-        # Only the first try of a sequence is timed: the dialog is already up on the retries.
-        settle = (
-            self._settle_and_time_unlock
-            if self.context.wait_for_unlock_attempts == 0
-            else self._sleep
-        )
-        if not settle(self._config.flow_timing.focus_settle_delay):
+        if not self._sleep(self._config.flow_timing.focus_settle_delay):
             return State.WAIT_FOR_UNLOCK
         # v1 captures the full window height here (no max_y limit) — distinct from CHECK_UNLOCK,
         # which uses the same "unlock" template against a max_search_y-limited frame.
@@ -1079,6 +1013,11 @@ class _HandlersMixin:
             if float(np.abs(fresh - thumb).mean()) >= (
                 self._config.game_recovery.static_recent_delta
             ):
+                # A live screen: reset the station search in-flow, within the same episode window
+                # as an UNKNOWN panel; past it, the self-stop + auto-resume below takes over.
+                if self._config.strategy.viewport_error_reset and self._unknown_reset_allowed():
+                    context.invalidate_viewport()  # as stop() would
+                    raise _StationSearchReset(str(exc)) from exc
                 raise
             context.strategy_waiting_liveness = True
             context.invalidate_viewport()

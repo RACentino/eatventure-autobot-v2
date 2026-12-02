@@ -117,10 +117,6 @@ class GameLauncher:
                     "managed" if process_id == owned_pid else "external", process_id, self.serial)
         return process_id
 
-    @property
-    def owns_mirror(self) -> bool:
-        return self._mirror is not None
-
     def select_device(self) -> bool:
         devices = self._devices()
         selected = [d for d in devices if self.serial is None or d.serial == self.serial]

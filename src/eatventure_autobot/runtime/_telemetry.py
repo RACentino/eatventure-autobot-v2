@@ -35,7 +35,7 @@ def _top_close_position(positions: dict[Point, int]) -> str:
 
 
 def _popup_summary(samples: Collection[int]) -> str:
-    """p50/p95/max in ms of the recent popup first-seen times (nearest rank), or '-' with none."""
+    """p50/p95/max of recent ms samples (box_gap_ms, stats_burst_ms; nearest rank), or '-'."""
     if not samples:
         return "-"
     ordered = sorted(samples)
@@ -55,11 +55,13 @@ def _nl_routes(attempts: dict[str, int], done: dict[str, int]) -> str:
 def _frame_thumbnail(frame: np.ndarray) -> np.ndarray:
     """64x36 grayscale subsample, enough to tell a frozen or dimmed view from a live one.
     ponytail: nearest-pixel sampling, not an area average; it only has to distinguish an identical
-    frame (delta 0) from an animated one, so no cv2 call and any frame size works."""
-    gray = frame.mean(axis=2) if frame.ndim == 3 else frame.astype(np.float64)
-    rows = np.linspace(0, gray.shape[0] - 1, 36).astype(int)
-    cols = np.linspace(0, gray.shape[1] - 1, 64).astype(int)
-    return np.asarray(gray[rows][:, cols])
+    frame (delta 0) from an animated one, so no cv2 call and any frame size works. Subsampling
+    before the channel mean gives the same array as averaging the whole frame first (each output
+    pixel is the mean of the same three values), ~9 ms -> ~0.2 ms per frame."""
+    rows = np.linspace(0, frame.shape[0] - 1, 36).astype(int)
+    cols = np.linspace(0, frame.shape[1] - 1, 64).astype(int)
+    sampled = frame[rows][:, cols]
+    return np.asarray(sampled.mean(axis=2) if sampled.ndim == 3 else sampled.astype(np.float64))
 
 
 def _format_near_misses(
@@ -132,13 +134,14 @@ class _TelemetryMixin:
         context = self.context
         logger.info(
             "metrics cfg=%s run_s=%.0f levels=%d holds=%d boxes=%d guard_trips=%d "
-            "idle_scrolls=%d stall_alerts=%d hold_capped=%d hold_avg_s=%.1f nl_unlock_miss=%d "
+            "idle_scrolls=%d stall_alerts=%d hold_capped=%d hold_avg_s=%.1f hold_grey_s=%.1f "
+            "nl_unlock_miss=%d "
             "relaunches=%d relaunch_failures=%d frame_delta_5m=%s close_clicks=%d "
             "close_suppressed=%d close_check_s=%.1f recovery_taps=%d close_top=%s "
             "box_zone_skips=%d box_click_fails=%d box_floods=%d stats_checks=%d stats_hits=%d "
-            "post_scroll_boxes=%d popup_ms=%s popup_seen=%d popup_never=%d popup_early=%d "
-            "check_unlock_clicks=%d popup_stale=%d popup_moving=%d popup_moving_px=%s "
-            "box_gap_ms=%s unlock_ms=%s unlock_never=%d nl_greyed_exits=%d nl_routes=%s "
+            "stats_early=%d stats_burst_ms=%s "
+            "post_scroll_boxes=%d check_unlock_clicks=%d box_gap_ms=%s nl_greyed_exits=%d "
+            "nl_routes=%s "
             "calls=%s | %s",
             self._config_fingerprint,
             total,
@@ -150,6 +153,7 @@ class _TelemetryMixin:
             context.stall_alerts,
             context.holds_capped,
             context.hold_seconds_total / max(1, context.holds_completed),
+            context.hold_grey_seconds / max(1, context.holds_completed),
             context.nl_unlock_miss,
             context.relaunches,
             context.relaunch_failures,
@@ -164,18 +168,11 @@ class _TelemetryMixin:
             context.box_floods,
             context.stats_checks,
             context.stats_hits,
+            context.stats_early,
+            _popup_summary(context.stats_burst_ms),
             context.post_scroll_boxes,
-            _popup_summary(context.popup_ms),
-            context.popup_seen,
-            context.popup_never,
-            context.popup_early,
             context.check_unlock_clicks,
-            context.popup_stale,
-            context.popup_moving,
-            _popup_summary(context.popup_moving_px),
             _popup_summary(context.box_gap_ms),
-            _popup_summary(context.unlock_ms),
-            context.unlock_never,
             context.nl_greyed_exits,
             _nl_routes(context.nl_attempts, context.nl_done),
             ",".join(f"{state.name}:{count}" for state, count in self._state_calls.items() if count)
@@ -319,11 +316,6 @@ class _TelemetryMixin:
         if last is not None and now - last <= _BOX_GAP_MAX_SECONDS:
             self.context.box_gap_ms.append(round(1000 * (now - last)))
 
-    def _record_popup_seen(self, milliseconds: int) -> None:
-        context = self.context
-        context.popup_seen += 1
-        context.popup_ms.append(milliseconds)
-
     def _record_hold(self, seconds: float) -> None:
         self.context.hold_seconds_total += seconds
         # Within one poll gap of the cap = the clock ran out, not the popup vanishing.
@@ -340,9 +332,7 @@ class _TelemetryMixin:
         )
 
     def _report_level_completion(self) -> None:
-        now = time.monotonic()
         elapsed = self._level_mark().run_s - self.context.level_start_mark.run_s
-        self.context.current_level_start_time = now
         logger.info(
             "Restaurant %s completed in %.1f active handler seconds confirmed=true",
             self.context.total_levels_completed, elapsed

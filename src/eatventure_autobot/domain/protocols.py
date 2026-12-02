@@ -70,6 +70,8 @@ class InputController(Protocol):
         down_duration: float | None = None,
         up_duration: float | None = None,
         check_forbidden: bool = True,
+        *,
+        stop_when: Callable[[], bool] | None = None,
     ) -> bool: ...
 
     def drag(

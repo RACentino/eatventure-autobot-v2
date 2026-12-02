@@ -263,7 +263,11 @@ class PynputInputController:
         down_duration: float | None = None,
         up_duration: float | None = None,
         check_forbidden: bool = True,
+        *,
+        stop_when: Callable[[], bool] | None = None,
     ) -> bool:
+        """Tap repeatedly for `duration`. `stop_when`, if given, is asked after every tap; True
+        ends the burst there, without waiting out the rest of `duration`."""
         with self._lock:
             self._release_before_pointer_move()
             position = self._resolve_screen_position(x, y, relative, check_forbidden)
@@ -275,17 +279,21 @@ class PynputInputController:
             tap_duration = (_clamped_duration(down_duration, self._timing.mouse_down_duration)
                             + _clamped_duration(up_duration, self._timing.mouse_up_duration))
             click_count = 0
+            stopped = False
             while (remaining := end_time - time.monotonic()) > 0 and remaining >= tap_duration:
                 if not self._left_click_at(*position, down_duration, up_duration):
                     return False
                 click_count += 1
+                if stop_when is not None and stop_when():
+                    stopped = True
+                    break
                 remaining = end_time - time.monotonic()
                 if remaining <= 0:
                     break
                 if not self._wait(min(max(0.001, click_delay), remaining)):
                     return False
             remaining = end_time - time.monotonic()
-            if click_count and remaining > 0 and not self._wait(remaining):
+            if click_count and not stopped and remaining > 0 and not self._wait(remaining):
                 return False
             return click_count > 0 and self._wait(self._timing.click_delay)
 

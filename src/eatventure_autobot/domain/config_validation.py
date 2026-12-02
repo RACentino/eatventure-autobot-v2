@@ -48,14 +48,12 @@ def validate_scrcpy_recovery(config: ScrcpyRecoveryConfig) -> None:
         "box_delay",
         "upgrade_delay",
         "action_settle_delay",
-        "popup_probe_interval",
     ):
         _positive(name, getattr(config, name))
 
 
 def validate_thresholds(config: ThresholdConfig) -> None:
     for name in (
-        "match",
         "red_icon",
         "new_level_red_icon",
         "stats_red_icon",
@@ -163,6 +161,12 @@ def validate_stats_upgrade(config: StatsUpgradeConfig) -> None:
     _positive("mouse_down_duration", config.mouse_down_duration)
     _positive("mouse_up_duration", config.mouse_up_duration)
     _positive("panel_ready_timeout", config.panel_ready_timeout)
+    if config.early_stop and not (isfinite(config.early_stop_check_interval)
+                                  and config.early_stop_check_interval > 0):
+        raise ConfigError(
+            "stats_upgrade.early_stop_check_interval must be finite and > 0, got "
+            f"{config.early_stop_check_interval}"
+        )
 
 
 def validate_level_transition(config: LevelTransitionConfig, unlock_threshold: float) -> None:
@@ -238,8 +242,6 @@ def validate_resume(config: ResumeConfig) -> None:
         raise ConfigError(f"resume.check_seconds must be > 0, got {config.check_seconds}")
     if config.idle_seconds < 0:
         raise ConfigError(f"resume.idle_seconds must be >= 0, got {config.idle_seconds}")
-    if config.max_attempts < 0:
-        raise ConfigError(f"resume.max_attempts must be >= 0, got {config.max_attempts}")
 
 
 def validate_telegram(config: TelegramConfig) -> None:
