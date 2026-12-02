@@ -7,7 +7,6 @@ via reset_run)."""
 from collections import deque
 from dataclasses import dataclass, field
 
-from eatventure_autobot.domain.config import StationLayout
 from eatventure_autobot.domain.state import GameplayPhase
 from eatventure_autobot.domain.types import MatchCandidate, Point
 
@@ -36,46 +35,18 @@ def _recent() -> deque[int]:
 
 
 @dataclass
-class StationSurvey:
-    """Station identities are coordinates relative to the verified top of this restaurant."""
-
-    stations: list[Point] = field(default_factory=list)
-    completed: set[Point] = field(default_factory=set)
-    authenticated: set[Point] = field(default_factory=set)
-    first: Point | None = None
-    selected: Point | None = None
-    first_started_at: float | None = None
-    bottom_verified: bool = False
-    reverse_refresh_used: bool = False
-    camera_y: int | None = None
-    open_layouts: tuple[StationLayout, ...] = ()
-    first_override: Point | None = None
-    last_override: Point | None = None
-    income_wait: Point | None = None  # Give a cash-locked station one stats and crate pass.
-    panel_wait_pose: tuple[Point, int] | None = None  # Last tap and camera Y, for observation only.
-    panel_wait_started: float | None = None  # Clock at this station's first evidence wait.
-    cash_unlock_sent: bool = False
-
-
-@dataclass
 class FlowContext:
     gameplay_phase: GameplayPhase = GameplayPhase.FIRST
     viewport: int = 0
     target_viewport: int | None = None
     strategy_seek: bool = True
     strategy_fresh_entry: int = 0  # remaining localization probes at a confirmed arrival
-    # Accepted drags advance the sweep. All attempts count toward the viewport limit.
     strategy_scrolls: int = 0
-    strategy_scroll_attempts: int = field(default=0, kw_only=True)
     strategy_stationary_count: int = 0
     strategy_reanchored: bool = False
     strategy_waiting_liveness: bool = False
     strategy_unknown_panels: int = 0
     strategy_anchor: Point | None = None
-    first_station_deadline: float | None = field(default=None, kw_only=True)
-    first_station_deferred: bool = field(default=False, kw_only=True)
-    station_tapped: bool = field(default=False, kw_only=True)
-    survey: StationSurvey = field(default_factory=StationSurvey, kw_only=True)
     maxed_positions: set[Point] = field(default_factory=set)
     transition_pending: bool = False
     transition_departed: bool = False
@@ -179,10 +150,6 @@ class FlowContext:
     recovery_taps: int = 0  # X's tapped inside the recovery window (also counted in close_clicks)
     close_positions: dict[Point, int] = field(default_factory=dict)  # taps per X position
 
-    # Why the camera reference was dropped (diagnostics only): reason -> count, in the metrics
-    # line as viewport_resets=. Each reset costs a new localization (scroll gestures).
-    viewport_resets: dict[str, int] = field(default_factory=dict)
-
     oscillation_cycle_index: int = 1
     oscillation_leg_direction: int = 1
     oscillation_leg_progress: int = 0
@@ -201,43 +168,14 @@ class FlowContext:
             return
         self.successful_red_icon_rows.append(y)
 
-    def clear_station_target(self) -> None:
-        """Discard every clickable coordinate without losing the selected world station."""
-        self.station_tapped = False
-        self.strategy_anchor = self.target_viewport = self.upgrade_station_pos = None
-        self.red_icons.clear()
-        self.current_red_icon_index = 0
-
-    def reset_station_interaction(self) -> None:
-        self.strategy_unknown_panels = 0
-        self.survey.panel_wait_pose = None
-        self.survey.cash_unlock_sent = False
-
-    def invalidate_viewport(self, reason: str = "other") -> None:
-        self.viewport_resets[reason] = self.viewport_resets.get(reason, 0) + 1
+    def invalidate_viewport(self) -> None:
         self.viewport += 1
-        self.clear_station_target()
-        self.survey.camera_y = None
-        self.strategy_seek = True
-        self.strategy_fresh_entry = 0
-        self.strategy_stationary_count = 0
+        self.target_viewport = None
+        self.strategy_anchor = None
+        self.red_icons.clear()
         self.maxed_positions.clear()
+        self.upgrade_station_pos = None
         self.successful_red_icon_rows.clear()
-
-    def reset_restaurant(self) -> None:
-        self.survey = StationSurvey()
-        self.gameplay_phase = GameplayPhase.FIRST
-        self.first_station_deadline = None
-        self.first_station_deferred = False
-        self.strategy_unknown_panels = 0
-        self.reset_station_scrolls()
-        self.strategy_reanchored = False
-        self.invalidate_viewport("restaurant")
-
-    def reset_station_scrolls(self) -> None:
-        self.strategy_scrolls = 0
-        self.strategy_scroll_attempts = 0
-        self.strategy_stationary_count = 0
 
     def reset_search_cycle(self) -> None:
         """Verified transcription of _reset_search_cycle(): the search-flow reset only. It
@@ -275,6 +213,7 @@ class FlowContext:
         self.upgrade_found_in_cycle = False
         self.work_done = False
         self.consecutive_failed_upgrade_searches = 0
+        self.strategy_unknown_panels = 0
         self.strategy_reanchored = False
         self.strategy_fresh_entry = 0
         self.idle_scrolls = 0

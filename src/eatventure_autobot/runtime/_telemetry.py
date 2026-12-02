@@ -56,12 +56,10 @@ def _frame_thumbnail(frame: np.ndarray) -> np.ndarray:
     """64x36 grayscale subsample, enough to tell a frozen or dimmed view from a live one.
     ponytail: nearest-pixel sampling, not an area average; it only has to distinguish an identical
     frame (delta 0) from an animated one, so no cv2 call and any frame size works."""
-    rows = np.linspace(0, frame.shape[0] - 1, 36).astype(int)
-    cols = np.linspace(0, frame.shape[1] - 1, 64).astype(int)
-    # Sample first, then average: the per-pixel channel mean is the same, on 2,304 pixels instead
-    # of the whole frame (~11 ms -> ~0.05 ms).
-    sampled = frame[rows][:, cols]
-    return np.asarray(sampled.mean(axis=2) if frame.ndim == 3 else sampled.astype(np.float64))
+    gray = frame.mean(axis=2) if frame.ndim == 3 else frame.astype(np.float64)
+    rows = np.linspace(0, gray.shape[0] - 1, 36).astype(int)
+    cols = np.linspace(0, gray.shape[1] - 1, 64).astype(int)
+    return np.asarray(gray[rows][:, cols])
 
 
 def _format_near_misses(
@@ -141,7 +139,7 @@ class _TelemetryMixin:
             "post_scroll_boxes=%d popup_ms=%s popup_seen=%d popup_never=%d popup_early=%d "
             "check_unlock_clicks=%d popup_stale=%d popup_moving=%d popup_moving_px=%s "
             "box_gap_ms=%s unlock_ms=%s unlock_never=%d nl_greyed_exits=%d nl_routes=%s "
-            "viewport_resets=%s calls=%s | %s",
+            "calls=%s | %s",
             self._config_fingerprint,
             total,
             context.total_levels_completed,
@@ -180,8 +178,6 @@ class _TelemetryMixin:
             context.unlock_never,
             context.nl_greyed_exits,
             _nl_routes(context.nl_attempts, context.nl_done),
-            ",".join(f"{reason}:{count}" for reason, count in sorted(
-                context.viewport_resets.items())) or "-",
             ",".join(f"{state.name}:{count}" for state, count in self._state_calls.items() if count)
             or "-",
             shares or "-",

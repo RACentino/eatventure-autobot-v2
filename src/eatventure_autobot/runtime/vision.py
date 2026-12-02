@@ -6,10 +6,7 @@ threshold/HSV/region lookups out of the handlers, so a handler reads as flow, no
 import logging
 import math
 import time
-from dataclasses import dataclass
-from functools import cached_property
 from itertools import groupby
-from typing import Any
 
 import cv2
 import numpy as np
@@ -18,7 +15,7 @@ from eatventure_autobot.detection.opencv_matcher import (
     filter_by_template_consensus,
     hsv_ranges_mask,
 )
-from eatventure_autobot.domain.config import BotConfig, StationLayout, StrategyConfig
+from eatventure_autobot.domain.config import BotConfig, StrategyConfig
 from eatventure_autobot.domain.errors import CaptureError, DetectionError
 from eatventure_autobot.domain.protocols import InputController, ScreenCapture, TemplateMatcher
 from eatventure_autobot.domain.state import BoostLevel, StationPanel
@@ -38,19 +35,10 @@ logger = logging.getLogger(__name__)
 NEW_LEVEL_TEMPLATE = "newLevel"
 UNLOCK_TEMPLATE = "unlock"
 UPGRADE_STATION_TEMPLATE = "upgradeStation"
-# Full title strips are centered above the illustration on the 360×780 Open card.
-_OPEN_TITLE_CENTERS = BoundingBox(176, 305, 185, 318)
 _WORLD_SEARCH_TOP = 90
 _BUILT_STATION_MIN_CONFIDENCE = 0.95
 _VIEWPORT_MIN_RESPONSE = 0.25
 _VIEWPORT_MAX_DRIFT = 1.0
-# The white speech tail narrows by one pixel on each side per row in 360x780 captures.
-_TAIL_SAMPLE_GAP = 6
-_TAIL_RUN_WIDTH = (16, 38)
-_TAIL_X_TOLERANCE = 15
-_TAIL_STATION_Y = (-9, 29)
-_RANK_BADGE_UNLOCK_MARGIN = 0.0002
-_RANK_BADGE_BUTTON_SIZE = (132, 48)
 _IDLE_WORLD_REGION = BoundingBox(56, _WORLD_SEARCH_TOP, 310, 640)
 _IDLE_STATION_CLEARANCE_PX = 60
 _IDLE_COLOR_BIN_SIZE = 16
@@ -203,14 +191,6 @@ def _shifted(candidate: MatchCandidate, dx: int, dy: int) -> MatchCandidate:
     )
 
 
-@dataclass(frozen=True, slots=True)
-class StationPanelRead:
-    state: StationPanel = StationPanel.UNKNOWN
-    bounds: BoundingBox | None = None
-    upgrade: MatchCandidate | None = None
-    unlock: MatchCandidate | None = None
-
-
 class GameVision:
     def __init__(
         self,
@@ -230,11 +210,8 @@ class GameVision:
         self._panel_template_sizes: dict[str, tuple[int, int]] = {}
         self._panel_cache: tuple[
             np.ndarray, tuple[tuple[int, ...], BoundingBox | None, StrategyConfig],
-            BoundingBox | None, str | None,
+            BoundingBox | None,
         ] | None = None
-        # station_pan's SIFT features for its last two distinct (image, mask) inputs, newest first:
-        # one side is usually a fixed reference frame compared against every new capture.
-        self._sift_cache: list[tuple[np.ndarray, np.ndarray, Any]] = []
 
     # --- template lifecycle -------------------------------------------------------------
 
@@ -250,7 +227,6 @@ class GameVision:
             *strategy.marker_templates,
             strategy.restaurant_template, strategy.city_template, strategy.city_continue_template,
             *strategy.boost_templates,
-            *(layout.title_template for layout in strategy.endpoint_layouts),
         )
         failed: list[str] = []
         for name in dict.fromkeys((*baseline, *strategy_templates)):
@@ -476,20 +452,7 @@ class GameVision:
         height, width = frame.shape[:2]
         blurred = cv2.GaussianBlur(pixels, (3, 3), 0)
         # A visible masked header can fit while its transparent template border overhangs.
-        # The overhang pass only needs a border that no candidate window can reach past: one
-        # template plus however far the candidate-center box already sticks out of `pixels`.
-        # Same zero border, same windows, same scores as padding by the frame width (360), on a
-        # far smaller image (~85 ms -> a few ms per frame with no panel).
-        sizes = [self._panel_template_sizes.get(name) for name in names]
-        overhang = width
-        if all(size is not None for size in sizes):
-            span = max(max(size) for size in sizes if size is not None) + 1
-            box = BoundingBox(0, 0, width, height) if centers is None else centers
-            pixels_height, pixels_width = pixels.shape[:2]
-            overhang = span + max(0, crop_x - box.x_min, crop_y - box.y_min,
-                                  box.x_max - (crop_x + pixels_width),
-                                  box.y_max - (crop_y + pixels_height))
-        for padding in (0, overhang):
+        for padding in (0, width):
             image = (blurred if not padding else cv2.copyMakeBorder(
                 blurred, padding, padding, padding, padding, cv2.BORDER_CONSTANT
             ))
@@ -511,55 +474,14 @@ class GameVision:
                     bottom = min(height, box.y_max + origin_y)
                     if left < right and top < bottom:
                         bounds = BoundingBox(left, top, right, bottom)
-                        self._panel_cache = (observed, cache_key, bounds, name)
+                        self._panel_cache = (observed, cache_key, bounds)
                         return bounds
-        self._panel_cache = (observed, cache_key, None, None)
+        self._panel_cache = (observed, cache_key, None)
         return None
 
     def station_panel(
         self, frame: np.ndarray, *, held_position: Point | None = None,
     ) -> StationPanel:
-        return self.read_station_panel(frame, held_position=held_position).state
-
-    @cached_property
-    def _cash_coin(self) -> np.ndarray | None:
-        button = cv2.imread(str(self._config.paths.assets_dir / "unlock.png"))
-        if button is None or button.shape[:2] != (80, 140):
-            return None
-        return button[39:55, 33:49].copy()
-
-    def _cash_unlock(self, frame: np.ndarray, region: BoundingBox) -> MatchCandidate | None:
-        coin = self._cash_coin
-        price = frame[region.y_min + 30:region.y_min + 73, region.x_min + 8:region.x_min + 94]
-        if coin is None or price.shape[:2] != (43, 86):
-            return None
-        if cv2.matchTemplate(price, coin, cv2.TM_SQDIFF_NORMED).min() > 0.04:
-            return None
-        threshold = self._config.thresholds.unlock
-        minimum = max(0.0, threshold - _RANK_BADGE_UNLOCK_MARGIN)
-        button = self._find_one(frame, UNLOCK_TEMPLATE, minimum, search_region=region).best
-        if button is None or button.confidence >= threshold:
-            return button
-        # The rank badge obscures part of the template. Require the full active cash button
-        # recorded on the Lima board before accepting a near miss.
-        panel = frame[region.y_min:region.y_max, region.x_min:region.x_max]
-        hsv = cv2.cvtColor(panel, cv2.COLOR_BGR2HSV)
-        active = hsv_ranges_mask(hsv, self._config.upgrade_station.hsv.ranges)
-        _, _, components, _ = cv2.connectedComponentsWithStats(active)
-        for component in components[1:]:
-            left, top, width, height, area = map(int, component)
-            if (width, height) != _RANK_BADGE_BUTTON_SIZE or area < 0.8 * width * height:
-                continue
-            x, y = region.x_min + left, region.y_min + top
-            if x <= button.center[0] < x + width and y <= button.center[1] < y + height:
-                return MatchCandidate(button.template_name, button.confidence,
-                                      (x + width // 2, y + height // 2),
-                                      BoundingBox(x, y, x + width, y + height))
-        return None
-
-    def read_station_panel(
-        self, frame: np.ndarray, *, held_position: Point | None = None,
-    ) -> StationPanelRead:
         config = self._config.strategy
         tolerance = self._config.upgrade_station.disappear_position_tolerance_px
         near = (None if held_position is None else BoundingBox(
@@ -569,22 +491,17 @@ class GameVision:
         region = (self.station_panel_bounds(frame) if near is None
                   else self.station_panel_bounds(frame, near=near))
         if region is None:
-            return StationPanelRead(bounds=region)
+            return StationPanel.UNKNOWN
         max_frame = cv2.threshold(frame, config.max_text_min_value, 255, cv2.THRESH_BINARY)[1]
         max_frame = cv2.GaussianBlur(max_frame, (3, 3), 0)
         if any(self._find_one(max_frame, name, config.max_threshold,
                              search_region=region).found for name in config.max_templates):
-            return StationPanelRead(StationPanel.MAX, region)
-        if self._panel_cache is not None and self._panel_cache[3] == config.unlock_panel_template:
-            unlock = self._cash_unlock(frame, region)
-            if unlock is not None:
-                return StationPanelRead(StationPanel.AFFORDABLE, region, unlock=unlock)
-        else:
-            upgrade = self._find_one(frame, UPGRADE_STATION_TEMPLATE,
-                                     self._config.thresholds.upgrade_station, hsv_gated=True,
-                                     search_region=region).best
-            if upgrade is not None:
-                return StationPanelRead(StationPanel.AFFORDABLE, region, upgrade=upgrade)
+            return StationPanel.MAX
+        if (self._find_one(frame, UPGRADE_STATION_TEMPLATE,
+                          self._config.thresholds.upgrade_station, hsv_gated=True,
+                          search_region=region).found
+                or self.find_unlock_button(frame, search_region=region).found):
+            return StationPanel.AFFORDABLE
         locked = self._find_one(frame, config.locked_template, config.locked_threshold,
                                 search_region=region)
         if locked.best is not None:
@@ -595,42 +512,12 @@ class GameVision:
                 or not (box.x_min <= held_position[0] < box.x_max
                         and box.y_min <= held_position[1] < box.y_max)
             ):
-                return StationPanelRead(bounds=region)
+                return StationPanel.UNKNOWN
             hsv = cv2.cvtColor(frame[box.y_min:box.y_max, box.x_min:box.x_max], cv2.COLOR_BGR2HSV)
             red = hsv_ranges_mask(hsv, config.locked_price_hsv.ranges)
             if cv2.countNonZero(red) / red.size >= config.locked_price_hsv.min_match_ratio:
-                return StationPanelRead(StationPanel.LOCKED, region)
-        return StationPanelRead(bounds=region)
-
-    def panel_points_to(self, frame: np.ndarray, bounds: BoundingBox, station: Point) -> bool:
-        """Find the taper below the panel. At screen edges its tip is off-center."""
-        base = bounds.y_max - 1
-        if base < 0 or base + _TAIL_SAMPLE_GAP >= frame.shape[0]:
-            return False
-
-        def white_runs(y: int) -> list[tuple[int, int]]:
-            # A matched header can cut through a complete pointer on an edge-clamped card.
-            pixels = frame[y].min(axis=1) >= 245
-            edges = np.flatnonzero(np.diff(np.pad(pixels, 1)))
-            return [(int(left), int(right)) for left, right in edges.reshape(-1, 2)]
-
-        tips: list[Point] = []
-        taper = [white_runs(base + offset) for offset in range(1, _TAIL_SAMPLE_GAP + 1)]
-        for left, right in white_runs(base):
-            width = right - left
-            center = (left + right) // 2
-            if (not _TAIL_RUN_WIDTH[0] <= width <= _TAIL_RUN_WIDTH[1]
-                    or not bounds.x_min <= center < bounds.x_max
-                    or left == 0 or right == frame.shape[1]):
-                continue
-            if all(any(abs(lo - left - offset) <= 2 and abs(right - hi - offset) <= 2
-                       for lo, hi in runs) for offset, runs in enumerate(taper, 1)):
-                tips.append((center, base + width // 2))
-        if len(tips) != 1:
-            return False
-        x, y = tips[0]
-        return (abs(station[0] - x) <= _TAIL_X_TOLERANCE
-                and _TAIL_STATION_Y[0] <= station[1] - y <= _TAIL_STATION_Y[1])
+                return StationPanel.LOCKED
+        return StationPanel.UNKNOWN
 
     def viewport_still(self, before: np.ndarray, after: np.ndarray) -> bool | None:
         """Camera translation in world pixels; uncertain images cannot prove an edge."""
@@ -692,67 +579,6 @@ class GameVision:
             return bool(np.linalg.norm(drift, axis=1).max() <= _VIEWPORT_MAX_DRIFT)
         return None
 
-    def station_pan(self, before: np.ndarray, after: np.ndarray) -> Point | None:
-        """Measure vertical scroll from matching scenery across the overlapping playfield."""
-        bottom = min(before.shape[0], after.shape[0], self._config.capture_regions.max_search_y)
-        if before.shape[1:] != after.shape[1:] or bottom - _WORLD_SEARCH_TOP < 32:
-            return None
-        world = [cv2.cvtColor(frame[_WORLD_SEARCH_TOP:bottom], cv2.COLOR_BGR2GRAY)
-                 for frame in (before, after)]
-        height, width = world[0].shape
-        mask = np.full((height, width), 255, dtype=np.uint8)
-        zones = self._config.forbidden_zones
-        for zone in (*zones.numbered_zones, *zones.event_zone_options.values(), zones.click_zone):
-            end = bottom if zone.y_max is None else zone.y_max + 1
-            mask[max(0, zone.y_min - _WORLD_SEARCH_TOP):max(0, end - _WORLD_SEARCH_TOP),
-                 max(0, zone.x_min):zone.x_max + 1] = 0
-        detector = cv2.SIFT.create(nfeatures=600)
-        (keys_a, desc_a), (keys_b, desc_b) = [
-            self._sift_features(detector, image, mask) for image in world
-        ]
-        if desc_a is None or desc_b is None:
-            return None
-        matches = cv2.BFMatcher().knnMatch(desc_a, desc_b, k=2)
-        good = [pair[0] for pair in matches
-                if len(pair) == 2 and pair[0].distance < 0.72 * pair[1].distance]
-        if len(good) < 8:
-            return None
-        source = np.asarray([keys_a[m.queryIdx].pt for m in good], dtype=np.float32)
-        shifts = np.asarray([keys_b[m.trainIdx].pt for m in good], dtype=np.float32) - source
-        vertical = np.abs(shifts[:, 0]) <= 2
-        if np.count_nonzero(vertical) < 8:
-            return None
-        heights = np.rint(shifts[vertical, 1]).astype(int)
-        bins = np.bincount(heights - heights.min())
-        peak = int(heights.min() + np.argmax(np.convolve(bins, np.ones(5), "full")) - 2)
-        support = vertical & (np.abs(shifts[:, 1] - peak) <= 3)
-        if (support.sum() < 8 or support.sum() <= vertical.sum() / 2
-                or np.any(np.ptp(source[support], axis=0) < (width / 2, height / 5))):
-            return None
-        dx, dy = np.median(shifts[support], axis=0)
-        # Require enough common world to distinguish consecutive rows after a gesture.
-        return (round(float(dx)), round(float(dy))) if abs(dy) <= height / 2 else None
-
-    def _sift_features(self, detector: Any, image: np.ndarray, mask: np.ndarray) -> Any:
-        """detectAndCompute, reusing the result for an identical image and mask (SIFT output is a
-        function of its input). ~65-150 ms per frame, so the repeated reference side is free."""
-        for index, (cached_image, cached_mask, features) in enumerate(self._sift_cache):
-            if (cached_image.shape == image.shape and np.array_equal(cached_image, image)
-                    and np.array_equal(cached_mask, mask)):
-                self._sift_cache.insert(0, self._sift_cache.pop(index))
-                return features
-        features = detector.detectAndCompute(image, mask)
-        self._sift_cache = [(image, mask, features), *self._sift_cache[:1]]
-        return features
-
-    def station_view_still(self, before: np.ndarray, after: np.ndarray) -> bool:
-        height = min(before.shape[0], after.shape[0])
-        before, after = before[:height], after[:height]
-        if self.viewport_still(before, after) is True:
-            return True
-        shift = self.station_pan(before, after)
-        return shift is not None and max(map(abs, shift)) <= _VIEWPORT_MAX_DRIFT
-
     def _viewport_background(
         self, before: np.ndarray, after: np.ndarray,
     ) -> tuple[list[np.ndarray], np.ndarray]:
@@ -807,30 +633,6 @@ class GameVision:
     def _world_bottom(self, frame: np.ndarray) -> int:
         return int(min(frame.shape[0], self._config.red_icon_zones.new_level_zone.y_min,
                        self._config.red_icon_zones.upgrade_zone.y_min))
-
-    def station_arrows(self, frame: np.ndarray) -> list[MatchCandidate]:
-        """Verify world-arrow shapes locally with the currently selected template set."""
-        bottom = self._world_bottom(frame)
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        dx, dy = self._config.red_icon.offset
-        targets: list[MatchCandidate] = []
-        for shape in self._positional_arrows(hsv, bottom):
-            box = shape.bounding_box
-            # Some templates contain only the stem or one wing of the glyph.
-            pad = _POSITIONAL_ARROW_SIZE[0] // 2
-            region = BoundingBox(box.x_min - dx - pad, box.y_min - dy - pad,
-                                 box.x_max - dx + pad, box.y_max - dy + pad)
-            icons = self.find_red_icons(frame, search_region=region)
-            for icon in icons:
-                target = _shifted(icon, dx, dy)
-                x, y = target.center
-                if (box.x_min <= x < box.x_max and box.y_min <= y < box.y_max
-                        and _WORLD_SEARCH_TOP <= y < bottom and 0 <= x < frame.shape[1]
-                        and not any(math.dist(target.center, other.center) <
-                                    self._config.red_icon.fast_min_distance for other in targets)):
-                    targets.append(target)
-                    break
-        return targets
 
     def _positional_arrows(
         self, hsv: np.ndarray, bottom: int, row_tops: tuple[int, ...] = (),
@@ -1008,20 +810,6 @@ class GameVision:
         config = self._config.strategy
         binary = cv2.threshold(frame, config.max_text_min_value, 255, cv2.THRESH_BINARY)[1]
         return self._find_one(binary, config.restaurant_template, config.threshold).found
-
-    def open_station_layouts(self, frame: np.ndarray) -> tuple[StationLayout, ...]:
-        """Return the layouts for a unique title on an already verified Open card."""
-        config = self._config.strategy
-        titles = dict.fromkeys(layout.title_template for layout in config.endpoint_layouts)
-        if not self._loaded.issuperset(titles):
-            return ()
-        found = [title for title in titles if self._find_one(
-            frame, title, config.threshold, search_region=_OPEN_TITLE_CENTERS,
-        ).found]
-        if len(found) != 1:
-            return ()
-        return tuple(layout for layout in config.endpoint_layouts
-                     if layout.title_template == found[0])
 
     def city_arrival(self, frame: np.ndarray) -> bool:
         config = self._config.strategy

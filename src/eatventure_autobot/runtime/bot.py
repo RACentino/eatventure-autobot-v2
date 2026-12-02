@@ -18,13 +18,14 @@ from eatventure_autobot.domain.errors import CaptureError, ObservationError, Win
 from eatventure_autobot.domain.protocols import InputController, Notifier
 from eatventure_autobot.domain.state import (
     X_LOCKED_STATES,
+    GameplayPhase,
     PauseReason,
     State,
     StationPanel,
 )
 from eatventure_autobot.domain.types import BoundingBox, Point, Zone
 from eatventure_autobot.resilience.watchdog import StallWatchdog
-from eatventure_autobot.runtime._handlers import _HandlersMixin
+from eatventure_autobot.runtime._handlers import _HandlersMixin, _StationSearchReset
 from eatventure_autobot.runtime._recovery import _RecoveryMixin
 from eatventure_autobot.runtime._resume import _ResumeMixin, _ResumeWatch
 from eatventure_autobot.runtime._telemetry import (  # noqa: F401  (re-exported: tests import them)
@@ -63,10 +64,8 @@ FLOW_REVISION = (
     "edge-gated-station-matching-v1; bounded-renovation-verification-v1; "
     "consistent-last-two-views-v1; economy-footer-preemption-v1; "
     "open-upgrade-handoff-v1; repeat-hold-observation-v1; shared-renovation-frame-v1; "
-    "step-local-asset-frame-v1; bounded-panel-preprocessing-v1; completed-drag-sweep-v1; "
-    "timed-station-route-v1; settled-station-panel-v1; background-device-poll-v1; "
-    "no-empty-box-rescan-v1; verify-reuses-unlock-read-v1; stats-burst-probe-v1; "
-    "viewport-reset-reasons-v1"
+    "step-local-asset-frame-v1; bounded-panel-preprocessing-v1; background-device-poll-v1; "
+    "self-recovery-v1; in-flow-unknown-reset-v1"
 )
 
 
@@ -107,9 +106,7 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         self._game_recovery_pending = False
         self._phone_game_foreground: bool | None = None
         self._strategy_health_thumb: np.ndarray | None = None
-        self._strategy_top_frame: np.ndarray | None = None
         self._strategy_target_frame: np.ndarray | None = None
-        self._asset_captured_at = 0.0
         self._strategy_alive_at = 0.0
         self._vision = vision
         self._input = input_controller
@@ -122,6 +119,8 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         self._resume: _ResumeWatch | None = None
         self._crash_streak = 0
         self._crash_holds = -1  # holds_completed at the last unexpected failure
+        # (started, last reset, holds_completed) of the current in-flow UNKNOWN-panel reset episode.
+        self._unknown_streak: tuple[float, float, int] | None = None
         self._stop_requested = stop_event or threading.Event()
         self._running = threading.Event()
         self._step_lock = threading.RLock()
@@ -184,7 +183,8 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         self._close_level_lock_until = 0.0
         self._close_check_seconds = 0.0
         self._asset_frame: np.ndarray | None = None
-        # Shared monotonic clock for recovery and station capture deadlines.
+        # Clock for the recovery window (a test advances it from a fake sleep); everything else
+        # keeps using time.monotonic directly.
         self._clock: Callable[[], float] = time.monotonic
         self._handlers: dict[State, Callable[[], State]] = {
             State.FIND_RED_ICONS: self._handle_find_red_icons,
@@ -320,20 +320,17 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
                 self._game_recovery_pending = False
             if not self._prepare_start(report=report):
                 return False
+            phase = GameplayPhase.FIRST if report else self.context.gameplay_phase
             if self._manual_stop_requested.is_set() or self._stop_requested.is_set():
                 return False
             self._running.set()
             self._start_device_poller()
             self.pause_reason = None
-            if report:
-                self.context.reset_restaurant()
-                self._strategy_top_frame = self._strategy_target_frame = None
-            else:
-                self.context.invalidate_viewport("resume")
-                # Re-tap fresh: a pre-stop evidence wait or sent unlock must not outlive the stop.
-                self.context.reset_station_interaction()
+            self.context.invalidate_viewport()
+            self.context.gameplay_phase = phase
+            self.context.strategy_seek = True
             self.context.strategy_waiting_liveness = False
-            self.context.reset_station_scrolls()
+            self.context.strategy_scrolls = self.context.strategy_stationary_count = 0
             self._strategy_health_thumb = None
             if self._progress is not None:
                 self._progress.checkpoint("active")
@@ -363,7 +360,7 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
             self._input.release_left_button()
             self.state = State.FIND_RED_ICONS
             self.context.reset_run()
-            self.context.invalidate_viewport("stop")
+            self.context.invalidate_viewport()
             self.context.transition_pending = False
             if self._progress is not None:
                 reason = self.pause_reason or PauseReason.ERROR
@@ -457,11 +454,11 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         started = time.monotonic()
         self._asset_frame = observed if self._config.strategy.enabled else None
         try:
-            released = False
-            if self._asset_frame is not None and self.context.station_tapped:
-                self._read_active_station(self._asset_frame, self._asset_captured_at)
-                released = self.context.strategy_anchor is None
-            next_state = State.FIND_RED_ICONS if released else self._handlers[previous_state]()
+            next_state = self._handlers[previous_state]()
+        except _StationSearchReset as exc:
+            logger.warning("%s; resetting the station search without stopping", exc)
+            self._reset_station_search()
+            next_state = State.FIND_RED_ICONS
         finally:
             self._asset_frame = None
         self._state_seconds[previous_state] += time.monotonic() - started
@@ -511,6 +508,19 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         logger.error("%d unexpected failures with no completed hold between them; staying stopped",
                      self._crash_streak)
         return False
+
+    def _reset_station_search(self) -> None:
+        """The context resets of stop() + start(report=False), without stopping: no idle wait, no
+        alert. Used when a station's panel stayed UNKNOWN; _observe_strategy_panel has already
+        invalidated the viewport before raising."""
+        self._input.release_left_button()
+        self.context.reset_run()
+        self.context.transition_pending = False
+        self.context.strategy_seek = True
+        self.context.strategy_waiting_liveness = False
+        self.context.strategy_scrolls = self.context.strategy_stationary_count = 0
+        self._strategy_health_thumb = None
+        self._watchdog.reset()
 
     def _recover_stalled_mirror(self) -> bool:
         """Only failed UI observations pay for an independent phone-progress check."""

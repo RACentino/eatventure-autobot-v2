@@ -3,7 +3,6 @@ that used to live in a dataclass __post_init__ lives here instead, called explic
 constructs a config (see runtime/config_factory.py for the app's own construction path)."""
 
 from math import isfinite
-from sys import float_info
 
 from eatventure_autobot.domain.config import (
     BotConfig,
@@ -249,15 +248,6 @@ def validate_telegram(config: TelegramConfig) -> None:
 
 
 def _validate_strategy(config: StrategyConfig) -> None:
-    timeout = config.first_station_timeout_seconds
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not (
-        0 < timeout <= float_info.max
-    ):
-        raise ConfigError("strategy.first_station_timeout_seconds must be finite and > 0")
-    retap, limit = config.panel_retap_seconds, config.panel_wait_limit_seconds
-    if not (isfinite(retap) and isfinite(limit) and 0 < retap < limit):
-        raise ConfigError("strategy.panel_retap_seconds must be finite, > 0 and below "
-                          "strategy.panel_wait_limit_seconds")
     _fraction("strategy.threshold", config.threshold)
     _fraction("strategy.locked_threshold", config.locked_threshold)
     _fraction("strategy.panel_threshold", config.panel_threshold)
@@ -266,19 +256,15 @@ def _validate_strategy(config: StrategyConfig) -> None:
     interval = config.target_observation_interval
     if not isfinite(interval) or interval <= 0:
         raise ConfigError("strategy.target_observation_interval must be finite and > 0")
+    window = config.unknown_panel_reset_seconds
+    if not isfinite(window) or window <= 0:
+        raise ConfigError("strategy.unknown_panel_reset_seconds must be finite and > 0")
     if not 0 < config.max_text_min_value < 255:
         raise ConfigError("strategy.max_text_min_value must be between 1 and 254")
     if config.viewport_limit < 1:
         raise ConfigError("strategy.viewport_limit must be positive")
     if config.enabled and not config.calibrated:
         raise ConfigError("Strategy requires supervised MAX/non-MAX fixture calibration")
-    for layout in config.endpoint_layouts:
-        endpoints = [point for point in (layout.first, layout.last) if point is not None]
-        if (not layout.title_template.strip() or not endpoints
-                or len(set(layout.stations)) != len(layout.stations)
-                or not set(endpoints).issubset(layout.stations)
-                or (len(layout.stations) > 1 and layout.first == layout.last)):
-            raise ConfigError("Endpoint layout needs a title, unique stations and valid endpoints")
 
 
 def validate_bot_config(config: BotConfig) -> None:

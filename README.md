@@ -42,37 +42,20 @@ recovery. Existing-window device verification currently uses Linux `/proc`; Wind
 managed-launch path.
 
 Start the bot with the commands below; it selects the device before adopting or launching scrcpy.
+See [candidate validation](VALIDATION.md) for the calibration and throughput gates. The default strategy
+maxes the first station, then the last, then the intermediate stations in reverse order. Only a
+visible MAX observation advances a phase; missing or unaffordable buttons do not. Candidate runtime
+accounting is enabled by default.
 
-The default strategy verifies the top of the restaurant and selects the leftmost station on the
-highest confirmed row as FIRST. Its timer starts when the bot sees a Level or Unlock panel
-attached to FIRST. Set `StrategyConfig.first_station_timeout_seconds` to a positive number of
-seconds. The default is `120.0`, and fractional seconds also work. [config.py](src/eatventure_autobot/domain/config.py)
-
-| When the bot sees FIRST reach MAX | What it does next |
-| --- | --- |
-| Before the deadline | Survey to the bottom, max LAST, then finish the remaining stations in reverse order. |
-| At or after the deadline, or still waiting at the deadline | Open the next distinct station (SECOND) and stay with it until its own MAX. Then survey for LAST, max it, revisit FIRST if unfinished, and finish the remaining stations in reverse order. |
-
-At 360×780, FIRST is the leftmost station less than 12 pixels below the highest confirmed
-station. Two stationary bottom probes precede selection of LAST, the rightmost station less
-than 12 pixels above the lowest. The bot measures both edges from positions relative to the
-restaurant top. Confirmed stations keep their positions when arrows disappear. On a board with
-multiple stations LAST must differ from FIRST. The other stations keep their top-to-bottom,
-left-to-right row order.
-
-Fresh observations can change FIRST until its own panel appears. After that, SECOND can be a
-newly revealed station above FIRST. If SECOND is also LAST, its MAX counts once. If the survey
-finds only FIRST, the bot finishes it without another deadline.
-
-A restaurant exception requires a unique Open title and a one-to-one match of the entire surveyed
-board. A possible change to FIRST triggers the bounded survey before its timer starts. A missed
-Open or ambiguous layout uses row order. The production exception list is empty pending a recording
-that independently identifies a station's ordinal.
-
-The initial camera search retains its down-first 3/3/6/6 sweep. Two stationary probes establish
-the top. Setting `camera_edge_checks_first=False` lets a freshly opened restaurant use its
-starting view. Automatic recovery keeps the restaurant's route and timer. A manual start or
-a new restaurant starts a fresh route. Candidate runtime accounting is enabled by default.
+Station searches combine stable detections and use screen coordinates: top row then left for
+FIRST, then the lowest target in the rightmost column for LAST. A 12-pixel column tolerance
+absorbs template-center jitter. FIRST can use a stable visible target; LAST requires
+bottom-edge verification so an on-screen middle station cannot replace an off-screen endpoint.
+Two identical nonempty target sets finish localization; differing sets use a third view.
+The observation interval includes detection work rather
+than adding an extra delay after it. Searches retain the original down-first 3/3/6/6 sweep and
+handle assets between drags. `StrategyConfig.camera_edge_checks_first=True` also requires an
+edge check before FIRST.
 
 Managed scrcpy uses the recorded test profile: always-on-top, screen-off, 360×780, no audio,
 stay-awake, H.264, zero video buffering, 12M bitrate, maximum 144 FPS and maximum dimension 1024.
