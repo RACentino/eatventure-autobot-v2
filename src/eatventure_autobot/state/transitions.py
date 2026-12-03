@@ -449,7 +449,7 @@ def confirm_restaurant(context: FlowContext, start_visible: bool) -> bool:
     context.idle_scrolls = 0
     context.reset_search_cycle()
     context.invalidate_viewport()
-    context.gameplay_phase = GameplayPhase.FIRST
+    context.restart_route()
     context.strategy_seek = True
     context.strategy_scrolls = context.strategy_stationary_count = 0
     context.strategy_reanchored = False
@@ -516,10 +516,65 @@ def observe_station(context: FlowContext, panel: StationPanel) -> None:
             or context.strategy_anchor is None):
         return
     context.maxed_positions.add(context.strategy_anchor)
-    if context.gameplay_phase == GameplayPhase.FIRST:
-        context.gameplay_phase = GameplayPhase.LAST
-        context.strategy_seek = True
-        context.strategy_scrolls = context.strategy_stationary_count = 0
+    if context.gameplay_phase in (GameplayPhase.FIRST, GameplayPhase.FURTHEST):
+        enter_last(context)
     elif context.gameplay_phase == GameplayPhase.LAST:
         context.gameplay_phase = GameplayPhase.REVERSE_MIDDLE
     context.strategy_anchor = None
+
+
+# --- first-station timeout detour ----------------------------------------------------------------
+
+# Viable detour stations: an upgrade arrow (RedIcon*) or an unbuilt-station marker. Built
+# landmarks (stationBuilt*) and positional footprints (stationPosition) carry no sign the station
+# can progress.
+DETOUR_TEMPLATE_PREFIXES = ("RedIcon", "stationMarker")
+
+
+def enter_last(context: FlowContext) -> None:
+    """Seek the LAST station; the detour, if any, is over."""
+    context.gameplay_phase = GameplayPhase.LAST
+    context.strategy_seek = True
+    context.strategy_scrolls = context.strategy_stationary_count = 0
+    context.clear_detour()
+
+
+def start_detour(context: FlowContext, now: float, timeout: float) -> bool:
+    """FIRST ran out of time: switch to FURTHEST, remembering where the first station is so the
+    pick after the scroll can leave it out. Needs a valid FIRST anchor (the column rule's
+    reference); timeout 0 disables the detour."""
+    started = context.first_started_at
+    anchor = context.strategy_anchor
+    if (context.gameplay_phase != GameplayPhase.FIRST or timeout <= 0 or started is None
+            or now - started < timeout or anchor is None
+            or context.target_viewport != context.viewport):
+        return False
+    context.gameplay_phase = GameplayPhase.FURTHEST
+    context.detour_point = anchor
+    context.strategy_anchor = context.target_viewport = None
+    context.red_icons = []
+    context.strategy_seek = False
+    context.strategy_scrolls = context.strategy_stationary_count = 0
+    return True
+
+
+def detour_target(
+    context: FlowContext, candidates: Iterable[MatchCandidate], *, tolerance: int, min_y: int,
+) -> tuple[MatchCandidate | None, bool]:
+    """The furthest viable station (lowest row, then rightmost: the non-FIRST strategy_target
+    pick). A downward scroll moves the view straight up, so the first station can only be in its
+    old column at or above its old row; candidates there are used only when nothing else is
+    viable, and the second value says so (the caller then time-limits the pick)."""
+    viable = [c for c in candidates
+              if c.template_name.startswith(DETOUR_TEMPLATE_PREFIXES) and c.center[1] >= min_y]
+    first = context.detour_point
+    # ponytail: no camera tracking (unreliable on recorded pans); the window can also hold the
+    # station just below the first, which is why a column pick only gets the fallback limit.
+    in_column = [c for c in viable if first is not None
+                 and abs(c.center[0] - first[0]) <= tolerance
+                 and c.center[1] <= first[1] + tolerance]
+    target = strategy_target(context, [c for c in viable if c not in in_column])
+    if target is not None:
+        return target, False
+    fallback = strategy_target(context, in_column)
+    return fallback, fallback is not None

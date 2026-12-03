@@ -265,6 +265,14 @@ def _validate_strategy(config: StrategyConfig) -> None:
         raise ConfigError("strategy.max_text_min_value must be between 1 and 254")
     if config.viewport_limit < 1:
         raise ConfigError("strategy.viewport_limit must be positive")
+    timeout = config.first_station_timeout_seconds
+    if not isfinite(timeout) or timeout < 0:
+        raise ConfigError("strategy.first_station_timeout_seconds must be finite and >= 0")
+    if not 0 <= config.first_detour_scrolls < config.viewport_limit:
+        raise ConfigError("strategy.first_detour_scrolls must be >= 0 and below viewport_limit")
+    fallback = config.first_detour_fallback_seconds
+    if not isfinite(fallback) or fallback <= 0:
+        raise ConfigError("strategy.first_detour_fallback_seconds must be finite and > 0")
     if config.enabled and not config.calibrated:
         raise ConfigError("Strategy requires supervised MAX/non-MAX fixture calibration")
 

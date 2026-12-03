@@ -10,6 +10,9 @@ class PauseReason(Enum):
 
 class GameplayPhase(Enum):
     FIRST = "first"
+    # The first station missed strategy.first_station_timeout_seconds: work the furthest viable
+    # station below it, then LAST.
+    FURTHEST = "furthest"
     LAST = "last"
     REVERSE_MIDDLE = "reverse_middle"
 

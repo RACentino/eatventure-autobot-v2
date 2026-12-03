@@ -329,7 +329,10 @@ class _HandlersMixin:
             if self._unknown_reset_allowed():
                 raise _StationSearchReset("Station panel remained UNKNOWN")
             raise ObservationError("Station panel remained UNKNOWN; retry localization")
+        before = context.gameplay_phase
         flow.observe_station(context, panel)
+        if context.gameplay_phase != before:
+            self._log_phase_change(before, "station MAX")
         return panel
 
     def _unknown_reset_allowed(self) -> bool:
@@ -1188,6 +1191,11 @@ class _HandlersMixin:
                 and (renovation := self._candidate_renovation_footer(ready_frame)) is not None):
             return renovation
         context = self.context
+        if flow.start_detour(context, self._clock(),
+                             self._config.strategy.first_station_timeout_seconds):
+            return self._scroll_into_detour()
+        if context.gameplay_phase == GameplayPhase.FURTHEST:
+            self._steady_detour(ready_frame)
         if (context.strategy_anchor is not None and context.target_viewport == context.viewport
                 and context.red_icons):
             return self._reuse_station_anchor(ready_frame, context.strategy_anchor)
@@ -1206,7 +1214,12 @@ class _HandlersMixin:
         if isinstance(observation, State):
             return observation
         fresh, targets = observation
-        target = flow.strategy_target(context, targets, viewport_width=ready_frame.shape[1])
+        if context.gameplay_phase == GameplayPhase.FURTHEST:
+            target = self._pick_detour_station(targets)
+            if target is None:
+                return State.FIND_RED_ICONS
+        else:
+            target = flow.strategy_target(context, targets, viewport_width=ready_frame.shape[1])
         if fresh_entry:
             if target is None:
                 context.stats_from_find = True
@@ -1229,17 +1242,97 @@ class _HandlersMixin:
             # Leave room above the station for a complete Level/MAX panel below the HUD.
             moved = self._strategy_scroll(-1)
             return State.UPGRADE_STATS if moved is not None else State.FIND_RED_ICONS
+        return self._lock_station_target(target, fresh)
+
+    def _lock_station_target(self, target: MatchCandidate, frame: np.ndarray) -> State:
+        context = self.context
         context.strategy_scrolls = 0
         context.strategy_stationary_count = 0
         context.strategy_anchor = target.center
         context.target_viewport = context.viewport
         context.red_icons = [target]
-        self._strategy_target_frame = fresh
+        self._strategy_target_frame = frame
         context.current_red_icon_index = 0
         if target.template_name == "stationPosition":
             logger.info("Positional %s station fallback at %s; panel verification required",
                         context.gameplay_phase.value, target.center)
+        if context.gameplay_phase == GameplayPhase.FURTHEST:
+            context.detour_lock = target
+            logger.info("Furthest viable station selected at %s", target.center)
+        elif context.gameplay_phase == GameplayPhase.FIRST and context.first_started_at is None:
+            context.first_started_at = self._clock()  # the first-station timeout counts from here
         return State.CLICK_RED_ICON
+
+    def _scroll_into_detour(self) -> State:
+        """FIRST timed out (flow.start_detour): scroll down before the furthest viable station is
+        picked on the next FIND, after the usual asset cycle that follows a scroll."""
+        gestures = self._config.strategy.first_detour_scrolls
+        self._log_phase_change(
+            GameplayPhase.FIRST,
+            f"first station not MAX in time; scrolling down {gestures} gesture(s)",
+        )
+        if gestures == 0:
+            return State.FIND_RED_ICONS  # pick from the current view
+        moved: bool | None = None
+        for _ in range(gestures):
+            moved = self._strategy_scroll(1)
+            if not moved:  # False: bottom edge reached; None: cancelled (the pick still follows)
+                break
+        return State.UPGRADE_STATS if moved is not None else State.FIND_RED_ICONS
+
+    def _steady_detour(self, frame: np.ndarray) -> None:
+        """Keep FURTHEST on its station through the resets and resumes that drop the anchor and
+        set strategy_seek (UNKNOWN panels after a cash unlock are routine): before the pick, the
+        next FIND re-picks from this view under the same column rule; after it, the same station is
+        re-locked while the camera has not moved. Leaves for LAST when a fallback pick's limit has
+        passed or the camera moved."""
+        context = self.context
+        deadline = context.detour_deadline
+        if deadline is not None and self._clock() >= deadline:
+            self._leave_detour("column station not MAX within the fallback limit")
+            return
+        locked = context.detour_lock
+        tracked = (context.strategy_anchor is not None
+                   and context.target_viewport == context.viewport and context.red_icons)
+        if locked is not None and not tracked:
+            reference = self._strategy_target_frame
+            if reference is None or self._vision.viewport_still(reference, frame) is not True:
+                self._leave_detour(f"camera moved off the detour station at {locked.center}")
+                return
+            context.strategy_anchor = locked.center
+            context.target_viewport = context.viewport
+            context.red_icons = [locked]
+            logger.info("Detour station at %s re-locked after a reset", locked.center)
+        context.strategy_seek = False
+
+    def _pick_detour_station(self, targets: list[MatchCandidate]) -> MatchCandidate | None:
+        context = self.context
+        target, column_only = flow.detour_target(
+            context, targets, tolerance=self._config.red_icon.fast_min_distance,
+            min_y=_MIN_STATION_TARGET_Y,
+        )
+        if target is None:
+            self._leave_detour("no viable station below the first one")
+            return None
+        if column_only and context.detour_deadline is None:
+            limit = self._config.strategy.first_detour_fallback_seconds
+            context.detour_deadline = self._clock() + limit
+            logger.info("Detour: only the first station's column is viable; %s gets %.0f s",
+                        target.center, limit)
+        return target
+
+    def _leave_detour(self, reason: str) -> None:
+        context = self.context
+        flow.enter_last(context)
+        context.strategy_anchor = context.target_viewport = None
+        context.red_icons = []
+        self._log_phase_change(GameplayPhase.FURTHEST, reason)
+
+    def _log_phase_change(self, before: GameplayPhase, reason: str) -> None:
+        started = self.context.first_started_at
+        elapsed = "-" if started is None else f"{self._clock() - started:.1f}"
+        logger.info("Station phase %s -> %s: %s (%s s since the first station's first selection)",
+                    before.value, self.context.gameplay_phase.value, reason, elapsed)
 
     def _seek_station_edge(self, visible_target: bool) -> State | None:
         context = self.context

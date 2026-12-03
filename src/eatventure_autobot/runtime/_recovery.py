@@ -14,7 +14,7 @@ import numpy as np
 from eatventure_autobot.domain.config import BotConfig
 from eatventure_autobot.domain.errors import CaptureError
 from eatventure_autobot.domain.protocols import InputController, Notifier
-from eatventure_autobot.domain.state import X_LOCKED_STATES, GameplayPhase, PauseReason, State
+from eatventure_autobot.domain.state import X_LOCKED_STATES, PauseReason, State
 from eatventure_autobot.domain.types import MatchCandidate, Point
 from eatventure_autobot.resilience.watchdog import StallWatchdog, WatchdogVerdict
 from eatventure_autobot.runtime._telemetry import _frame_thumbnail
@@ -305,7 +305,7 @@ class _RecoveryMixin:
         minutes = (time.monotonic() - self._idle_started_at) / 60
         self._game_recovery_pending = True
         if launcher.relaunch(self._stop_requested):
-            context.gameplay_phase = GameplayPhase.FIRST
+            context.restart_route()
             context.relaunches += 1
             self._notifier.notify_game_relaunch(True, minutes)
             self._game_recovery_pending = (

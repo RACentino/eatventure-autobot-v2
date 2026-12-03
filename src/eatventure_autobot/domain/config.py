@@ -669,6 +669,17 @@ class StrategyConfig:
     # instead of an immediate self-stop, which cost ~62 s each (resume idle counts from the stop).
     # False restores the immediate self-stop.
     viewport_error_reset: bool = True
+    # Owner rule: a first station not MAX this many seconds (wall clock) after its first selection
+    # in a restaurant is left for the furthest viable station below it, then LAST, then the middle
+    # pass (which finishes the first station too). Checked at the next station selection, so a
+    # running hold ends first. 0 disables the detour.
+    first_station_timeout_seconds: float = 120.0
+    # Station scroll-down gestures (cursor drag up, ~ScrollConfig.pixel_step each) before the
+    # furthest viable station is picked; 0 picks from the current view.
+    first_detour_scrolls: int = 1
+    # The detour's only viable stations can sit in the first station's column at or above its old
+    # row: that may be the first station itself, so one of them gets this long, then LAST.
+    first_detour_fallback_seconds: float = 30.0
 
 
 @dataclass(frozen=True, slots=True)

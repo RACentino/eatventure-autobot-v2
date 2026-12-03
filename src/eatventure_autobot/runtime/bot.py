@@ -18,7 +18,6 @@ from eatventure_autobot.domain.errors import CaptureError, ObservationError, Win
 from eatventure_autobot.domain.protocols import InputController, Notifier
 from eatventure_autobot.domain.state import (
     X_LOCKED_STATES,
-    GameplayPhase,
     PauseReason,
     State,
     StationPanel,
@@ -65,7 +64,7 @@ FLOW_REVISION = (
     "consistent-last-two-views-v1; economy-footer-preemption-v1; "
     "open-upgrade-handoff-v1; repeat-hold-observation-v1; shared-renovation-frame-v1; "
     "step-local-asset-frame-v1; bounded-panel-preprocessing-v1; background-device-poll-v1; "
-    "self-recovery-v1; in-flow-unknown-reset-v1"
+    "self-recovery-v1; in-flow-unknown-reset-v1; first-station-detour-v1"
 )
 
 
@@ -320,14 +319,14 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
                 self._game_recovery_pending = False
             if not self._prepare_start(report=report):
                 return False
-            phase = GameplayPhase.FIRST if report else self.context.gameplay_phase
             if self._manual_stop_requested.is_set() or self._stop_requested.is_set():
                 return False
             self._running.set()
             self._start_device_poller()
             self.pause_reason = None
             self.context.invalidate_viewport()
-            self.context.gameplay_phase = phase
+            if report:  # an auto-resume keeps the route and its first-station clock
+                self.context.restart_route()
             self.context.strategy_seek = True
             self.context.strategy_waiting_liveness = False
             self.context.strategy_scrolls = self.context.strategy_stationary_count = 0

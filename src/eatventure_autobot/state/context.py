@@ -47,6 +47,15 @@ class FlowContext:
     strategy_waiting_liveness: bool = False
     strategy_unknown_panels: int = 0
     strategy_anchor: Point | None = None
+    # First-station timeout detour (strategy.first_station_timeout_seconds). first_started_at: the
+    # wall clock of FIRST's first lock in this restaurant. detour_point: the first station's anchor
+    # in the view before the detour scroll (the column rule's reference). detour_lock: the detour
+    # station once picked, re-locked after a reset on a still camera. detour_deadline: set only
+    # when the detour had to fall back to a station in the first station's column.
+    first_started_at: float | None = None
+    detour_point: Point | None = None
+    detour_lock: MatchCandidate | None = None
+    detour_deadline: float | None = None
     maxed_positions: set[Point] = field(default_factory=set)
     transition_pending: bool = False
     transition_departed: bool = False
@@ -154,6 +163,17 @@ class FlowContext:
         ):
             return
         self.successful_red_icon_rows.append(y)
+
+    def restart_route(self) -> None:
+        """A restaurant's station order starts over at FIRST, with a fresh first-station clock."""
+        self.gameplay_phase = GameplayPhase.FIRST
+        self.first_started_at = None
+        self.clear_detour()
+
+    def clear_detour(self) -> None:
+        self.detour_point = None
+        self.detour_lock = None
+        self.detour_deadline = None
 
     def invalidate_viewport(self) -> None:
         self.viewport += 1
