@@ -3,6 +3,7 @@
 Moved out of bot.py unchanged; EatventureBot inherits it. What it reaches on self is declared
 at the top of the class."""
 
+import contextlib
 import dataclasses
 import logging
 import threading
@@ -13,9 +14,9 @@ from typing import TYPE_CHECKING
 from eatventure_autobot.domain.config import BotConfig
 from eatventure_autobot.domain.errors import CaptureError
 from eatventure_autobot.domain.protocols import InputController, Notifier
-from eatventure_autobot.domain.state import PauseReason, State
+from eatventure_autobot.domain.state import PauseReason
 from eatventure_autobot.domain.types import Point
-from eatventure_autobot.runtime.game_recovery import GameLauncher
+from eatventure_autobot.runtime.device import DeviceLink
 from eatventure_autobot.runtime.progress import ProgressLedger
 from eatventure_autobot.runtime.vision import GameVision
 
@@ -41,7 +42,6 @@ class _ResumeWatch:
     attempts: int = 0
     logged: tuple[bool, bool] | None = None  # (ready, quiet) of the last logged check
     logged_at: float = 0.0
-    restart_mirror: bool = False
 
 
 class _ResumeMixin:
@@ -55,12 +55,11 @@ class _ResumeMixin:
     _resume: _ResumeWatch | None
     _started_at: float
     _vision: GameVision
-    _launcher: GameLauncher | None
+    _device_link: DeviceLink | None
     _progress: ProgressLedger | None
     _stop_requested: threading.Event
     _manual_stop_requested: threading.Event
     pause_reason: PauseReason | None
-    _game_recovery_pending: bool
 
     if TYPE_CHECKING:  # annotation only: nothing here exists at runtime
 
@@ -72,9 +71,6 @@ class _ResumeMixin:
             ...
 
         def _device_available(self, *, force: bool = False) -> bool: ...
-        def _relaunch_game(self) -> State: ...
-
-        def _restart_mirror(self, cancelled: threading.Event) -> bool: ...
 
         def _bind_existing_mirror(self) -> bool: ...
 
@@ -167,41 +163,23 @@ class _ResumeMixin:
             return
         if self._manual_stop_requested.is_set() or self._resume is not watch:
             return
-        if not ready and self._launcher is not None and not self._launcher.mirror_bound():
+        if not ready and self._device_link is not None and not self._device_link.mirror_bound():
             self._bind_existing_mirror()
             ready = self._vision.environment_ready()
         watch.attempts += 1
         backoff = min(_RESUME_MAX_BACKOFF_SECONDS,
                       config.check_seconds * 2 ** min(watch.attempts, 20))
         watch.check_at = now + backoff
-        if watch.restart_mirror:
-            if self._restart_mirror(self._manual_stop_requested):
-                watch.restart_mirror = False
-                watch.check_at = self._clock() + config.check_seconds
-            return
         if not ready:
             # Not ready means start() would touch the window (usually: another app has the focus).
             # Nobody has used the PC for idle_seconds, so this is the one place the bot brings the
             # window up itself; a failed raise (locked session, window gone) just waits a check.
             if not (config.raise_window and self._vision.raise_target()):
-                try:
+                # A window that is gone stays gone until Z: scrcpy is only started at startup.
+                with contextlib.suppress(CaptureError):
                     self._vision.ensure_target_ready()
-                except CaptureError:
-                    self._restart_mirror(self._manual_stop_requested)
                 return
             logger.info("Resume: raised the game window after %.0f s of nobody at the PC", idle)
-        if self._game_recovery_pending:
-            if self._manual_stop_requested.is_set() or not self._device_available(force=True):
-                return
-            self._stop_requested.clear()
-            self._relaunch_game()
-            self._stop_requested.set()
-            watch.activity_at = self._clock()
-            if not self._game_recovery_pending:
-                watch.attempts = 0
-                backoff = config.check_seconds
-            watch.check_at = self._clock() + backoff
-            return
         if self.start(report=False):
             logger.info(
                 "Auto-resumed after %.0f min (attempt %d): %s",

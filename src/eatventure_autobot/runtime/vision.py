@@ -521,6 +521,44 @@ class GameVision:
 
     def viewport_still(self, before: np.ndarray, after: np.ndarray) -> bool | None:
         """Camera translation in world pixels; uncertain images cannot prove an edge."""
+        gray = self._viewport_gray(before, after)
+        if gray is None:
+            return None
+        shift = self._phase_shift(gray)
+        if shift is not None:
+            return math.hypot(*shift) <= _VIEWPORT_MAX_DRIFT
+        found = self._orb_transform(before, after, gray)
+        if found is None:
+            return None
+        transform, width, height = found
+        corners = np.asarray([(0, 0), (width - 1, 0), (0, height - 1),
+                              (width - 1, height - 1)], dtype=np.float32)
+        drift = corners @ transform[:, :2].T + transform[:, 2] - corners
+        return bool(np.linalg.norm(drift, axis=1).max() <= _VIEWPORT_MAX_DRIFT)
+
+    def viewport_shift(self, before: np.ndarray, after: np.ndarray) -> tuple[int, int] | None:
+        """How far the world moved from `before` to `after`: a point p in `before` is at
+        p + shift in `after`. None when the two views cannot be matched."""
+        gray = self._viewport_gray(before, after)
+        if gray is None:
+            return None
+        height, width = gray[0].shape
+        shift = self._phase_shift(gray)
+        # Correlation is periodic in the region size: on a recorded pan a true -291 px read as
+        # +285 with a passing response, and a -206 px pan stayed under the gate. Those go to the
+        # feature match, which read -291.1 and -206.5 on the same frames.
+        if shift is not None and abs(shift[0]) <= width / 3 and abs(shift[1]) <= height / 3:
+            return round(shift[0]), round(shift[1])
+        found = self._orb_transform(before, after, gray, pan=True)
+        # A camera pan is a pure translation; anything else is not a usable match.
+        if found is None or not np.allclose(found[0][:, :2], np.eye(2), atol=0.02):
+            return None
+        return round(float(found[0][0, 2])), round(float(found[0][1, 2]))
+
+    def _viewport_gray(
+        self, before: np.ndarray, after: np.ndarray,
+    ) -> list[np.ndarray] | None:
+        """The world region of both frames in float grey, or None when it cannot be compared."""
         if before.shape != after.shape:
             return None
         margin = before.shape[1] // 6
@@ -531,6 +569,10 @@ class GameVision:
         gray = [cv2.cvtColor(region, cv2.COLOR_BGR2GRAY).astype(np.float32) for region in regions]
         if any(float(image.std()) < 1.0 for image in gray):
             return None
+        return gray
+
+    @staticmethod
+    def _phase_shift(gray: list[np.ndarray]) -> tuple[float, float] | None:
         height, width = gray[0].shape
         window = cv2.createHanningWindow((width, height), cv2.CV_32F)
         # Crowd effects obscure fine detail; retry weak matches with calibrated low-pass filtering.
@@ -540,11 +582,20 @@ class GameVision:
             shift, response = cv2.phaseCorrelate(images[0], images[1], window)
             if (math.isfinite(response) and response >= _VIEWPORT_MIN_RESPONSE
                     and all(math.isfinite(value) for value in shift)):
-                return math.hypot(*shift) <= _VIEWPORT_MAX_DRIFT
+                return float(shift[0]), float(shift[1])
+        return None
+
+    def _orb_transform(
+        self, before: np.ndarray, after: np.ndarray, gray: list[np.ndarray], *, pan: bool = False,
+    ) -> tuple[np.ndarray, int, int] | None:
+        """Feature-consensus transform before -> after, with the matched image's width and height.
+        pan=True measures a moved camera: the views overlap only in part, so the matches cannot
+        span half the region, and the static-background pass (built to prove stillness) is skipped.
+        """
         # Animated crowds can overwhelm correlation. Require distributed feature consensus
         # before trusting the fallback; a few matching sprites cannot prove a stationary view.
         images = [image.astype(np.uint8) for image in gray]
-        for background_only in (False, True):
+        for background_only in (False,) if pan else (False, True):
             stable: np.ndarray | None = None
             if background_only:
                 images, stable = self._viewport_background(before, after)
@@ -571,12 +622,9 @@ class GameVision:
             supported = inliers.ravel().astype(bool)
             if supported.sum() < 10 or supported.mean() < 0.5:
                 continue
-            if np.any(np.ptp(source[supported], axis=0) < (width / 2, height / 2)):
+            if not pan and np.any(np.ptp(source[supported], axis=0) < (width / 2, height / 2)):
                 continue
-            corners = np.asarray([(0, 0), (width - 1, 0), (0, height - 1),
-                                  (width - 1, height - 1)], dtype=np.float32)
-            drift = corners @ transform[:, :2].T + transform[:, 2] - corners
-            return bool(np.linalg.norm(drift, axis=1).max() <= _VIEWPORT_MAX_DRIFT)
+            return transform, width, height
         return None
 
     def _viewport_background(
@@ -693,8 +741,13 @@ class GameVision:
             return None
         return MatchCandidate("stationPosition", 0.0, (left + width // 2, top + height // 2), box)
 
-    def station_targets(self, frame: np.ndarray) -> list[MatchCandidate]:
-        """Station click points from footprints or the existing arrow-to-station offset."""
+    def station_targets(
+        self, frame: np.ndarray, *, affordable: bool = False,
+    ) -> list[MatchCandidate]:
+        """Station click points from footprints or the existing arrow-to-station offset.
+        affordable=True keeps only stations showing a red icon: the arrows themselves, and a
+        marker or built station only while an arrow sits on it (the arrow is folded into such a
+        match below, so its name alone says nothing about affordability)."""
         config = self._config.strategy
         # The legacy scan cap excludes valid edge stations; the footer bounds the world.
         bottom = self._world_bottom(frame)
@@ -731,14 +784,15 @@ class GameVision:
                         for zone in protected) for icon in icons
         ):
             icons = self.find_red_icons(frame, force_normal_mode=True, search_region=region)
-        for icon in icons:
-            target = _shifted(icon, *self._config.red_icon.offset)
-            if (not _WORLD_SEARCH_TOP <= target.center[1] < bottom
-                    or not 0 <= target.center[0] < frame.shape[1]):
-                continue
-            if not any(math.dist(target.center, other.center) < (
-                    self._config.red_icon.fast_min_distance) for other in targets):
-                targets.append(target)
+        arrows = [target for target in (_shifted(icon, offset_x, offset_y) for icon in icons)
+                  if _WORLD_SEARCH_TOP <= target.center[1] < bottom
+                  and 0 <= target.center[0] < frame.shape[1]]
+        if affordable:
+            targets = [target for target in targets if any(
+                math.dist(target.center, arrow.center) < margin for arrow in arrows)]
+        for arrow in arrows:
+            if not any(math.dist(arrow.center, other.center) < margin for other in targets):
+                targets.append(arrow)
         return targets
 
     def empty_world_point(

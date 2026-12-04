@@ -10,7 +10,6 @@ from collections import deque
 from collections.abc import Callable
 from contextlib import ExitStack
 
-import cv2
 import numpy as np
 
 from eatventure_autobot.domain.config import BotConfig
@@ -18,6 +17,7 @@ from eatventure_autobot.domain.errors import CaptureError, ObservationError, Win
 from eatventure_autobot.domain.protocols import InputController, Notifier
 from eatventure_autobot.domain.state import (
     X_LOCKED_STATES,
+    DetourRole,
     PauseReason,
     State,
     StationPanel,
@@ -25,7 +25,7 @@ from eatventure_autobot.domain.state import (
 from eatventure_autobot.domain.types import BoundingBox, Point, Zone
 from eatventure_autobot.resilience.watchdog import StallWatchdog
 from eatventure_autobot.runtime._handlers import _HandlersMixin, _StationSearchReset
-from eatventure_autobot.runtime._recovery import _RecoveryMixin
+from eatventure_autobot.runtime._popups import _PopupMixin
 from eatventure_autobot.runtime._resume import _ResumeMixin, _ResumeWatch
 from eatventure_autobot.runtime._telemetry import (  # noqa: F401  (re-exported: tests import them)
     _format_near_misses,
@@ -35,7 +35,7 @@ from eatventure_autobot.runtime._telemetry import (  # noqa: F401  (re-exported:
     _TelemetryMixin,
     _top_close_position,
 )
-from eatventure_autobot.runtime.game_recovery import GameLauncher
+from eatventure_autobot.runtime.device import DeviceLink
 from eatventure_autobot.runtime.progress import ProgressLedger
 from eatventure_autobot.runtime.vision import GameVision
 from eatventure_autobot.state.context import FlowContext
@@ -43,7 +43,7 @@ from eatventure_autobot.state.context import FlowContext
 logger = logging.getLogger(__name__)
 # The calibrated panel touch area extends beyond its visible/template bounds.
 _IDLE_PANEL_PADDING_PX = 30
-# Background device check (GameRecoveryConfig.background_device_poll): the old inline cadence, and
+# Background device check (DeviceConfig.background_device_poll): the old inline cadence, and
 # how old its result may be before _device_available runs the adb calls itself again.
 _DEVICE_POLL_SECONDS = 1.0
 _DEVICE_SNAPSHOT_MAX_AGE = 2.5
@@ -64,7 +64,9 @@ FLOW_REVISION = (
     "consistent-last-two-views-v1; economy-footer-preemption-v1; "
     "open-upgrade-handoff-v1; repeat-hold-observation-v1; shared-renovation-frame-v1; "
     "step-local-asset-frame-v1; bounded-panel-preprocessing-v1; background-device-poll-v1; "
-    "self-recovery-v1; in-flow-unknown-reset-v1; first-station-detour-v1"
+    "self-recovery-v1; in-flow-unknown-reset-v1; first-station-detour-v1; "
+    "first-station-alternate-v1; no-game-recovery-v1; always-in-flow-reset-v1; "
+    "measured-alternation-v1; affordable-alternation-v1"
 )
 
 
@@ -80,7 +82,7 @@ def _config_fingerprint(config: BotConfig) -> str:
     return hashlib.sha1(repr(tuning).encode(), usedforsecurity=False).hexdigest()[:8]
 
 
-class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixin):
+class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
     def __init__(
         self,
         config: BotConfig,
@@ -88,7 +90,7 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         input_controller: InputController,
         notifier: Notifier,
         stop_event: threading.Event | None = None,
-        game_launcher: GameLauncher | None = None,
+        device_link: DeviceLink | None = None,
         desktop_notifier: Callable[[str, str], None] | None = None,
         progress: ProgressLedger | None = None,
     ) -> None:
@@ -97,16 +99,13 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         self.pause_reason: PauseReason | None = PauseReason.MANUAL
         self._manual_stop_requested = threading.Event()
         self._device_check_at = 0.0
-        # Latest (connected, game foreground, monotonic time) from the background device poll; the
-        # thread writes only this tuple, every reaction to it stays on the bot thread.
-        self._device_snapshot: tuple[bool, bool | None, float] | None = None
+        # Latest (connected, monotonic time) from the background device poll; the thread writes
+        # only this tuple, every reaction to it stays on the bot thread.
+        self._device_snapshot: tuple[bool, float] | None = None
         self._device_poller: threading.Thread | None = None
         self._device_poller_closed = threading.Event()
-        self._game_recovery_pending = False
-        self._phone_game_foreground: bool | None = None
-        self._strategy_health_thumb: np.ndarray | None = None
         self._strategy_target_frame: np.ndarray | None = None
-        self._strategy_alive_at = 0.0
+        self._detour_frames: dict[DetourRole, np.ndarray] = {}
         self._vision = vision
         self._input = input_controller
         self._notifier = notifier
@@ -118,8 +117,6 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         self._resume: _ResumeWatch | None = None
         self._crash_streak = 0
         self._crash_holds = -1  # holds_completed at the last unexpected failure
-        # (started, last reset, holds_completed) of the current in-flow UNKNOWN-panel reset episode.
-        self._unknown_streak: tuple[float, float, int] | None = None
         self._stop_requested = stop_event or threading.Event()
         self._running = threading.Event()
         self._step_lock = threading.RLock()
@@ -156,23 +153,17 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         # (taken before the last drag): near the animation-only level means the drag moved nothing.
         self._early_probe_pending = False
         self._scan_delta: float | None = None
-        # Dead-game detection: thumbnail of the first OPEN_BOXES scan of the current idle streak
-        # (the "before" picture), the latest scan, and the one at the previous metrics line.
-        # None launcher = recovery off (tests, or disabled in config); the thumbnails still feed
-        # the stall probe and the frame_delta_5m metric.
-        self._launcher = game_launcher
+        # Stall-probe pictures: thumbnail of the first OPEN_BOXES scan of the current idle streak
+        # (the "before" picture), the latest scan, and the one at the previous metrics line. They
+        # feed the probes and the frame_delta_5m metric only. None link = no adb (tests).
+        self._device_link = device_link
         self._package_probed = False
         self._streak_thumb: np.ndarray | None = None
         # Armed by the first landed scroll of an idle streak (_maybe_alert_stall); the next
         # OPEN_BOXES scan takes the "before" picture and disarms it, whatever else happened between.
         self._streak_anchor_pending = False
-        # A recent picture of the same streak (the early-probe scan, then each alert's scan): the
-        # dead-game check also asks whether the screen stopped moving SINCE then, because the
-        # "before" picture above can predate a freeze (see GameRecoveryConfig.static_recent_delta).
-        self._recent_thumb: np.ndarray | None = None
         self._latest_thumb: np.ndarray | None = None
         self._metrics_thumb: np.ndarray | None = None
-        self._relaunch_progress: tuple[int, int] | None = None
         # Red-X rule (see _dismiss_popup): where the last X was tapped and how many times in a row,
         # when the rule may act again after standing down, when the post-level lock ends, and the
         # time the pre-check has cost (capture + match), reported in the metrics line.
@@ -182,8 +173,8 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         self._close_level_lock_until = 0.0
         self._close_check_seconds = 0.0
         self._asset_frame: np.ndarray | None = None
-        # Clock for the recovery window (a test advances it from a fake sleep); everything else
-        # keeps using time.monotonic directly.
+        # Clock for the station time limits, the device check and resume (a test advances it);
+        # everything else keeps using time.monotonic directly.
         self._clock: Callable[[], float] = time.monotonic
         self._handlers: dict[State, Callable[[], State]] = {
             State.FIND_RED_ICONS: self._handle_find_red_icons,
@@ -221,55 +212,60 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         self._manual_stop_requested.clear()
 
     def _restart_mirror(self, cancelled: threading.Event) -> bool:
-        if self._launcher is None:
+        link = self._device_link
+        if link is None:
             return False
         window = self._config.window
-        if not self._launcher.restart_mirror(window.title, window.width, window.height, cancelled):
+        if not link.restart_mirror(window.title, window.width, window.height, cancelled):
             return False
-        if self._launcher.mirror_pid is not None:
-            self._vision.bind_mirror(self._launcher.mirror_pid)
+        if link.mirror_pid is not None:
+            self._vision.bind_mirror(link.mirror_pid)
         return True
 
     def _bind_existing_mirror(self) -> bool:
-        if self._launcher is None:
+        if self._device_link is None:
             return False
-        process_id = self._launcher.bind_existing_mirror(self._vision.mirror_windows())
+        process_id = self._device_link.bind_existing_mirror(self._vision.mirror_windows())
         if process_id is None:
             return False
         self._vision.bind_mirror(process_id)
         return True
 
     def _prepare_mirror(self, *, report: bool) -> bool:
-        launcher = self._launcher
-        if launcher is None:
+        link = self._device_link
+        if link is None:
             return True
         missing_window = False
-        if report or not launcher.mirror_bound():
-            missing_window = not self._bind_existing_mirror() and launcher.mirror_pid is not None
-        if launcher.mirror_bound() and not missing_window:
+        if report or not link.mirror_bound():
+            missing_window = not self._bind_existing_mirror() and link.mirror_pid is not None
+        if link.mirror_bound() and not missing_window:
             return True
-        recovery = self._config.game_recovery
-        if recovery.command_timeout <= 0 or recovery.recovery_poll_seconds <= 0:
+        if not report:  # auto-resume only re-binds an existing window; scrcpy starts only on Z
+            logger.warning("No selected-device scrcpy window to resume into; press Z to start one")
+            return False
+        device = self._config.device
+        if device.command_timeout <= 0 or device.mirror_poll_seconds <= 0:
             logger.error("scrcpy startup needs a positive timeout and polling interval")
             return False
         if not self._restart_mirror(self._manual_stop_requested):
             return False
-        attempts = math.ceil(recovery.command_timeout / recovery.recovery_poll_seconds)
+        attempts = math.ceil(device.command_timeout / device.mirror_poll_seconds)
         for _ in range(attempts):
-            if self._stop_requested.is_set() or not launcher.connected():
+            if self._stop_requested.is_set() or not link.connected():
                 return False
             try:
                 self._vision.ensure_target_ready(force=True)
                 return True
             except WindowNotAvailableError:
-                if not self._sleep(recovery.recovery_poll_seconds):
+                if not self._sleep(device.mirror_poll_seconds):
                     return False
         logger.error("Timed out waiting for the selected-device scrcpy window")
         return False
 
     def _prepare_start(self, *, report: bool) -> bool:
-        if self._launcher is not None:
-            available = self._launcher.select_device() if report else self._launcher.connected()
+        link = self._device_link
+        if link is not None:
+            available = link.select_device() if report else link.connected()
             if not available:
                 self._disconnect()
                 return False
@@ -289,7 +285,7 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
                 self._report_self_stop(f"cannot start: {exc}")
             self._stop_requested.set()
             return False
-        if self._launcher is not None and not self._launcher.mirror_bound():
+        if self._device_link is not None and not self._device_link.mirror_bound():
             logger.error("Selected-device scrcpy binding was lost before startup")
             self._stop_requested.set()
             return False
@@ -299,10 +295,9 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
                 self._report_self_stop("cannot start: target window is not foreground")
             self._stop_requested.set()
             return False
-        if (self._launcher is not None and self._config.game_recovery.enabled
-                and not self._package_probed):
-            self._package_probed = True  # package discovery is once per process
-            self._launcher.detect_package()
+        if self._device_link is not None and not self._package_probed:
+            self._package_probed = True  # package discovery (for the focus log) once per process
+            self._device_link.detect_package()
         return True
 
     def start(self, *, report: bool = True) -> bool:
@@ -316,7 +311,6 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
                 return False
             if report:
                 self._manual_stop_requested.clear()
-                self._game_recovery_pending = False
             if not self._prepare_start(report=report):
                 return False
             if self._manual_stop_requested.is_set() or self._stop_requested.is_set():
@@ -327,10 +321,11 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
             self.context.invalidate_viewport()
             if report:  # an auto-resume keeps the route and its first-station clock
                 self.context.restart_route()
+            elif self.context.detour_turn_at is not None:
+                # Time spent stopped (for another reason) is not the station's: restart its turn.
+                self.context.detour_turn_at = self._clock()
             self.context.strategy_seek = True
-            self.context.strategy_waiting_liveness = False
             self.context.strategy_scrolls = self.context.strategy_stationary_count = 0
-            self._strategy_health_thumb = None
             if self._progress is not None:
                 self._progress.checkpoint("active")
             self._resume = None  # running again, by a person or by poll_resume
@@ -346,7 +341,6 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
             self._manual_stop_requested.set()
             self.pause_reason = PauseReason.MANUAL
             self._resume = None
-            self._game_recovery_pending = False
         self._stop_requested.set()
 
     def stop(self, *, manual: bool = False) -> None:
@@ -375,8 +369,8 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
     def close(self) -> None:
         self._device_poller_closed.set()
         with ExitStack() as cleanup:
-            if self._launcher is not None:
-                cleanup.callback(self._launcher.close)
+            if self._device_link is not None:
+                cleanup.callback(self._device_link.close)
             cleanup.callback(self._vision.close)
             cleanup.callback(self._notifier.close)
             if self._progress is not None:
@@ -489,7 +483,6 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         if self.pause_reason != PauseReason.DISCONNECTED:
             self._report_self_stop("device disconnected")
         self.pause_reason = PauseReason.DISCONNECTED
-        self._game_recovery_pending = False
         self._resume = None
         self.stop()
         logger.warning("Device disconnected; manual resume required")
@@ -514,88 +507,37 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
         self.context.reset_run()
         self.context.transition_pending = False
         self.context.strategy_seek = True
-        self.context.strategy_waiting_liveness = False
         self.context.strategy_scrolls = self.context.strategy_stationary_count = 0
-        self._strategy_health_thumb = None
         self._watchdog.reset()
 
-    def _recover_stalled_mirror(self) -> bool:
-        """Only failed UI observations pay for an independent phone-progress check."""
-        if self._launcher is None or not self._config.game_recovery.enabled:
-            return False
-        if not self._device_available(force=True) or self._stop_requested.is_set():
-            return True
-        before = self._vision.capture().copy()
-        phone_before = None
-        for _ in range(3):
-            encoded = self._launcher.capture_device_png()
-            if self._stop_requested.is_set():
-                return True
-            if encoded is None:
-                return not self._device_available(force=True)
-            try:
-                phone = cv2.imdecode(np.frombuffer(encoded, np.uint8), cv2.IMREAD_COLOR)
-            except cv2.error:
-                return False
-            if phone is None:
-                return False
-            if phone_before is not None and not np.array_equal(phone_before, phone):
-                break
-            phone_before = phone
-        else:
-            return False
-        if not np.array_equal(before, self._vision.capture()):
-            return False
-        if not self._device_available(force=True) or self._stop_requested.is_set():
-            return True
-        logger.warning("Phone is changing but scrcpy is frozen; suspending input for mirror repair")
-        self.pause_reason = PauseReason.RECOVERY
-        self.stop()
-        self._game_recovery_pending = False
-        self._arm_resume("phone progresses while scrcpy display is frozen")
-        if self._resume is not None:
-            self._resume.restart_mirror = True
-        return True
-
     def _device_available(self, *, force: bool = False) -> bool:
-        if self._launcher is None:
+        if self._device_link is None:
             return True
         now = self._clock()
         if not force and now < self._device_check_at:
             return self.pause_reason != PauseReason.DISCONNECTED
         self._device_check_at = now + _DEVICE_POLL_SECONDS
         snapshot = self._device_snapshot
-        # Only a running bot reads the background result: stopped paths (the relaunch recovery
-        # window, resume) keep the old inline check, so nothing acts on a pre-stop reading.
+        # Only a running bot reads the background result: stopped paths (resume) keep the inline
+        # check, so nothing acts on a pre-stop reading.
         if (not force and snapshot is not None and self.running
-                and self._config.game_recovery.background_device_poll
-                and time.monotonic() - snapshot[2] <= _DEVICE_SNAPSHOT_MAX_AGE):
-            connected, foreground = snapshot[0], snapshot[1]
+                and self._config.device.background_device_poll
+                and time.monotonic() - snapshot[1] <= _DEVICE_SNAPSHOT_MAX_AGE):
+            connected = snapshot[0]
         else:
-            connected = self._launcher.connected()
-            foreground = (self._launcher.game_foreground()
-                          if connected and self._launcher.package is not None else None)
+            connected = self._device_link.connected()
         # One re-check before calling it a disconnect: one failed adb call latched a 5.6 h stop
         # (2026-11-30). Not _sleep(): while stopped (resume polls) _stop_requested is set, so that
         # would skip the re-check and latch DISCONNECTED (manual Z) on a single failed call.
         if not connected and not self._device_poller_closed.wait(_DEVICE_POLL_SECONDS):
-            connected = self._launcher.connected()
+            connected = self._device_link.connected()
         if connected:
-            self._phone_game_foreground = foreground
-            if self.running and self._phone_game_foreground is False:
-                logger.warning("Selected game left Android foreground; releasing input")
-                if self._config.game_recovery.enabled:
-                    self._queue_game_recovery()
-                else:
-                    self.pause_reason = PauseReason.ERROR
-                    self.stop()
-                return False
             return True
         self._disconnect()
         return False
 
     def _start_device_poller(self) -> None:
-        if (self._launcher is None or not self._config.game_recovery.background_device_poll
+        if (self._device_link is None or not self._config.device.background_device_poll
                 or (self._device_poller is not None and self._device_poller.is_alive())):
             return
         self._device_poller = threading.Thread(
@@ -605,17 +547,17 @@ class EatventureBot(_TelemetryMixin, _RecoveryMixin, _ResumeMixin, _HandlersMixi
 
     def _poll_device(self) -> None:
         """The adb half of _device_available, off the bot thread (~70-106 ms per second measured
-        there): it only stores a snapshot. Idles while the bot is stopped; ends on close()."""
-        launcher = self._launcher
-        if launcher is None:
+        there): it only stores a snapshot, then runs the log-only Android focus check. Idles while
+        the bot is stopped; ends on close()."""
+        link = self._device_link
+        if link is None:
             return
         while not self._device_poller_closed.is_set():
             if self._running.is_set():
                 try:
-                    connected = launcher.connected()
-                    foreground = (launcher.game_foreground()
-                                  if connected and launcher.package is not None else None)
-                    self._device_snapshot = (connected, foreground, time.monotonic())
+                    self._device_snapshot = (link.connected(), time.monotonic())
+                    if self._device_snapshot[0] and link.package is not None:
+                        link.log_focus()  # a log line on change; never stops the bot
                 except Exception:
                     logger.debug("Background device poll failed", exc_info=True)
             self._device_poller_closed.wait(_DEVICE_POLL_SECONDS)

@@ -1,4 +1,4 @@
-from enum import Enum, auto
+from enum import Enum, IntEnum, auto
 
 
 class PauseReason(Enum):
@@ -10,11 +10,18 @@ class PauseReason(Enum):
 
 class GameplayPhase(Enum):
     FIRST = "first"
-    # The first station missed strategy.first_station_timeout_seconds: work the furthest viable
-    # station below it, then LAST.
-    FURTHEST = "furthest"
+    # The first station missed strategy.first_station_timeout_seconds: alternate between it and
+    # the furthest viable station below it until both are MAX, then LAST.
+    ALTERNATE = "alternate"
     LAST = "last"
     REVERSE_MIDDLE = "reverse_middle"
+
+
+class DetourRole(IntEnum):
+    """The two stations of the ALTERNATE phase; indexes FlowContext.detour_stations."""
+
+    FIRST = 0
+    SECOND = 1
 
 
 class StationPanel(Enum):

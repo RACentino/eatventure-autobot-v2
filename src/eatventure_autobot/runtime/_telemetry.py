@@ -99,7 +99,6 @@ class _TelemetryMixin:
     _latest_thumb: np.ndarray | None
     _metrics_thumb: np.ndarray | None
     _notifier: Notifier
-    _recent_thumb: np.ndarray | None
     _scan_delta: float | None
     _stall_probe_pending: bool
     _state_calls: dict[State, int]
@@ -136,8 +135,8 @@ class _TelemetryMixin:
             "metrics cfg=%s run_s=%.0f levels=%d holds=%d boxes=%d guard_trips=%d "
             "idle_scrolls=%d stall_alerts=%d hold_capped=%d hold_avg_s=%.1f hold_grey_s=%.1f "
             "nl_unlock_miss=%d "
-            "relaunches=%d relaunch_failures=%d frame_delta_5m=%s close_clicks=%d "
-            "close_suppressed=%d close_check_s=%.1f recovery_taps=%d close_top=%s "
+            "frame_delta_5m=%s close_clicks=%d "
+            "close_suppressed=%d close_check_s=%.1f close_top=%s "
             "box_zone_skips=%d box_click_fails=%d box_floods=%d stats_checks=%d stats_hits=%d "
             "stats_early=%d stats_burst_ms=%s "
             "post_scroll_boxes=%d check_unlock_clicks=%d box_gap_ms=%s nl_greyed_exits=%d "
@@ -155,13 +154,10 @@ class _TelemetryMixin:
             context.hold_seconds_total / max(1, context.holds_completed),
             context.hold_grey_seconds / max(1, context.holds_completed),
             context.nl_unlock_miss,
-            context.relaunches,
-            context.relaunch_failures,
             self._frame_delta_since_last_metrics(),
             context.close_clicks,
             context.close_suppressed,
             self._close_check_seconds,
-            context.recovery_taps,
             _top_close_position(context.close_positions),
             context.box_zone_skips,
             context.box_click_fails,
@@ -181,8 +177,8 @@ class _TelemetryMixin:
         )
 
     def _frame_delta_since_last_metrics(self) -> str:
-        """Mean-abs-diff between the latest scan and the one at the previous metrics line: the
-        healthy-farm baseline that static_frame_delta is judged against (a dead game reads ~0)."""
+        """Mean-abs-diff between the latest scan and the one at the previous metrics line: how much
+        the farm animates between metrics lines (a frozen picture reads ~0). Diagnostics only."""
         latest, before = self._latest_thumb, self._metrics_thumb
         self._metrics_thumb = latest
         if latest is None or before is None:
@@ -201,7 +197,6 @@ class _TelemetryMixin:
         if idle == 1:
             self._idle_started_at = time.monotonic()
             self._streak_anchor_pending = True
-            self._recent_thumb = None  # a new streak never compares against an old one's picture
         early = self._config.scroll.stall_probe_scrolls
         if early > 0 and idle == early:
             self._early_probe_pending = True
@@ -257,9 +252,9 @@ class _TelemetryMixin:
         """One INFO line at `stall_probe_scrolls` idle scrolls: what box AND red-icon detection saw
         on this scan (best raw match per template, gates and zones not applied) and whether the last
         drag changed the picture. Box vs red-icon conf tells a crate-only miss from a miss of
-        everything; a flat picture change says the drag moved nothing. Log-only: no alert, never
-        reaches the dead-game check, leaves the alert probe's thumbnail alone, and a failure here
-        is logged, not raised (an unexpected handler error would stop the whole bot)."""
+        everything; a flat picture change says the drag moved nothing. Log-only: no alert, leaves
+        the alert probe's thumbnail alone, and a failure here is logged, not raised (an
+        unexpected handler error would stop the whole bot)."""
         if self.context.idle_scrolls <= 0:  # progress ended the streak before this scan ran
             return
         try:

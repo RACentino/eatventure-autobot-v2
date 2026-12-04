@@ -34,12 +34,16 @@ The bot uses a 360×780 client area. On Linux, starting the bot adopts an existi
 for the selected phone, including one with a custom title or launched with `--select-usb`.
 It verifies the live server's device serial and binds by process ID. If several user mirrors
 match, focus the one to use. If none matches, the bot launches its managed `EatventureAuto`
-window and waits for it to open. Set `GameRecoveryConfig.device_serial` when more
+window and waits for it to open. Set `DeviceConfig.device_serial` when more
 than one phone is connected. The selected serial and ADB transport identify the session; reconnecting
-requires manual resume. Only the bot's own scrcpy process can be restarted, and its command never
-uses `--kill-adb-on-close`. The bot leaves your external scrcpy process running on shutdown or
-recovery. Existing-window device verification currently uses Linux `/proc`; Windows retains the
-managed-launch path.
+requires manual resume. scrcpy is only started on a Z start: the bot never restarts it mid-run, and an
+auto-resume only re-binds a window that is still open. Its command never uses `--kill-adb-on-close`.
+The bot leaves your external scrcpy process running on shutdown. Existing-window device verification
+currently uses Linux `/proc`; Windows retains the managed-launch path.
+
+The bot never force-stops or relaunches the game. The once-a-second adb check only latches a
+disconnect; whether Android reports the game in front is logged (`Android focus:` lines, on change)
+and never pauses the bot.
 
 Start the bot with the commands below; it selects the device before adopting or launching scrcpy.
 See [candidate validation](VALIDATION.md) for the calibration and throughput gates. The default strategy
@@ -94,10 +98,9 @@ Fast mode matches a single red-icon template; Normal mode matches several and re
 templates to agree on a spot. Station search retries the same observation in Normal mode when
 Fast mode finds no usable world arrow, including when it sees only protected HUD icons.
 
-Automatic mirror/environment recovery retains the current MAX-proven phase and discards old
+Automatic resume after a self-stop retains the current MAX-proven phase and discards old
 coordinates. Manual resume and process restart reacquire FIRST. Reconstructing an already-MAX
-FIRST after personal gameplay or a successful game relaunch remains a limitation when its built
-station cannot be recognized;
+FIRST after personal gameplay remains a limitation when its built station cannot be recognized;
 the loot-box counter is never used as a restaurant identifier. For predictable ordering, start
 at a restaurant Open or city Welcome screen.
 
@@ -140,9 +143,14 @@ Built bottom-up, each layer depending only on the one beneath it:
 `state/transitions.py` accept observations and update flow state without hardware.
 
 Ordinary state stalls reset the search flow; restaurant-arrival confirmation has its own loading
-deadline. Known screen-observation failures (including persistent UNKNOWN station panels)
-release input and retry localization through the same recovery path as connected-device
-game/window failures, after the desktop has been idle for
+deadline. Persistent UNKNOWN station panels and camera-localization failures always reset the
+station search in-flow and never stop the bot (`StrategyConfig.viewport_error_reset=False` brings
+back the self-stop for localization failures). During the first/second-station alternation the
+bot finds each station again by measuring how far the camera now sits from the view the station
+was stored in, and only taps the corrected point inside the panel band and outside every forbidden
+zone. A station that opens no panel within `first_station_timeout_seconds` goes to the middle
+pass. Other known screen-observation failures release input and retry through the same
+auto-resume path as window failures, after the desktop has been idle for
 60 seconds, retrying with delays capped at 15 minutes. Manual pause and phone disconnection latch
 a manual-resume requirement. Programming errors stay visible and never enter automatic retries.
 

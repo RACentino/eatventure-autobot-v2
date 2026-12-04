@@ -9,8 +9,8 @@ from eatventure_autobot.domain.config import (
     BoxDetectionConfig,
     CaptureRegionConfig,
     CloseButtonConfig,
+    DeviceConfig,
     FlowTimingConfig,
-    GameRecoveryConfig,
     InputTimingConfig,
     LevelTransitionConfig,
     RedIconDetectionConfig,
@@ -216,25 +216,14 @@ def validate_close_button(config: CloseButtonConfig, threshold: float) -> None:
         raise ConfigError("close_button is enabled but template_names is empty")
 
 
-def validate_game_recovery(config: GameRecoveryConfig) -> None:
-    if config.stale_after_seconds <= 0:
-        raise ConfigError("game_recovery.stale_after_seconds must be positive")
-    if config.static_frame_delta <= 0:
-        raise ConfigError(f"static_frame_delta must be > 0, got {config.static_frame_delta}")
-    if config.static_recent_delta <= 0:
-        raise ConfigError(f"static_recent_delta must be > 0, got {config.static_recent_delta}")
-    if config.relaunch_settle_seconds < 0:
-        raise ConfigError(
-            f"relaunch_settle_seconds must be >= 0, got {config.relaunch_settle_seconds}"
-        )
+def validate_device(config: DeviceConfig) -> None:
     if config.command_timeout <= 0:
         raise ConfigError(f"command_timeout must be > 0, got {config.command_timeout}")
-    if config.recovery_poll_seconds <= 0:
-        raise ConfigError(
-            f"recovery_poll_seconds must be > 0, got {config.recovery_poll_seconds}"
-        )
-    if config.enabled and not (config.adb_path.strip() and config.package_hint.strip()):
-        raise ConfigError("game_recovery is enabled but adb_path/package_hint is empty")
+    if config.mirror_poll_seconds <= 0:
+        raise ConfigError(f"mirror_poll_seconds must be > 0, got {config.mirror_poll_seconds}")
+    # An empty hint would match every package, which silently turns the focus log off.
+    if not (config.adb_path.strip() and config.package_hint.strip()):
+        raise ConfigError("adb_path and package_hint must not be empty")
 
 
 def validate_resume(config: ResumeConfig) -> None:
@@ -258,9 +247,6 @@ def _validate_strategy(config: StrategyConfig) -> None:
     interval = config.target_observation_interval
     if not isfinite(interval) or interval <= 0:
         raise ConfigError("strategy.target_observation_interval must be finite and > 0")
-    window = config.unknown_panel_reset_seconds
-    if not isfinite(window) or window <= 0:
-        raise ConfigError("strategy.unknown_panel_reset_seconds must be finite and > 0")
     if not 0 < config.max_text_min_value < 255:
         raise ConfigError("strategy.max_text_min_value must be between 1 and 254")
     if config.viewport_limit < 1:
@@ -268,8 +254,11 @@ def _validate_strategy(config: StrategyConfig) -> None:
     timeout = config.first_station_timeout_seconds
     if not isfinite(timeout) or timeout < 0:
         raise ConfigError("strategy.first_station_timeout_seconds must be finite and >= 0")
-    if not 0 <= config.first_detour_scrolls < config.viewport_limit:
-        raise ConfigError("strategy.first_detour_scrolls must be >= 0 and below viewport_limit")
+    for name in ("first_detour_scrolls_down", "first_detour_scrolls_up"):
+        if not 0 <= getattr(config, name) < config.viewport_limit:
+            raise ConfigError(f"strategy.{name} must be >= 0 and below viewport_limit")
+    if config.first_detour_visits < 1:
+        raise ConfigError("strategy.first_detour_visits must be >= 1")
     fallback = config.first_detour_fallback_seconds
     if not isfinite(fallback) or fallback <= 0:
         raise ConfigError("strategy.first_detour_fallback_seconds must be finite and > 0")
@@ -294,7 +283,7 @@ def validate_bot_config(config: BotConfig) -> None:
     validate_level_transition(config.level_transition, config.thresholds.unlock)
     validate_scroll(config.scroll)
     validate_telegram(config.telegram)
-    validate_game_recovery(config.game_recovery)
+    validate_device(config.device)
     validate_resume(config.resume)
     validate_close_button(config.close_button, config.thresholds.close_button)
     _validate_strategy(config.strategy)

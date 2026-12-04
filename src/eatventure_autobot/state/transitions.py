@@ -41,7 +41,7 @@ from eatventure_autobot.domain.config import (
     LevelTransitionConfig,
     UpgradeStationConfig,
 )
-from eatventure_autobot.domain.state import GameplayPhase, State, StationPanel
+from eatventure_autobot.domain.state import DetourRole, GameplayPhase, State, StationPanel
 from eatventure_autobot.domain.types import MatchCandidate, Point
 from eatventure_autobot.state.context import (
     ROW_DEDUPE_DISTANCE,
@@ -253,7 +253,7 @@ def decide_upgrade_stats(context: FlowContext, obs: StatsIconObservation) -> Sta
     context.cycle_counter = 0
     # A hit after a hold is progress. A hit found by the idle loop is NOT: a badge that stays up
     # would zero the stall counter every cycle, so the early probe and the stall alert would never
-    # fire, and a frozen frame that shows the badge would never be relaunched.
+    # fire.
     if not obs.from_find:
         context.idle_scrolls = 0
     return State.OPEN_BOXES
@@ -516,20 +516,16 @@ def observe_station(context: FlowContext, panel: StationPanel) -> None:
             or context.strategy_anchor is None):
         return
     context.maxed_positions.add(context.strategy_anchor)
-    if context.gameplay_phase in (GameplayPhase.FIRST, GameplayPhase.FURTHEST):
+    if context.gameplay_phase == GameplayPhase.FIRST:
         enter_last(context)
+    elif context.gameplay_phase == GameplayPhase.ALTERNATE:
+        retire_detour_station(context)
     elif context.gameplay_phase == GameplayPhase.LAST:
         context.gameplay_phase = GameplayPhase.REVERSE_MIDDLE
     context.strategy_anchor = None
 
 
 # --- first-station timeout detour ----------------------------------------------------------------
-
-# Viable detour stations: an upgrade arrow (RedIcon*) or an unbuilt-station marker. Built
-# landmarks (stationBuilt*) and positional footprints (stationPosition) carry no sign the station
-# can progress.
-DETOUR_TEMPLATE_PREFIXES = ("RedIcon", "stationMarker")
-
 
 def enter_last(context: FlowContext) -> None:
     """Seek the LAST station; the detour, if any, is over."""
@@ -540,17 +536,18 @@ def enter_last(context: FlowContext) -> None:
 
 
 def start_detour(context: FlowContext, now: float, timeout: float) -> bool:
-    """FIRST ran out of time: switch to FURTHEST, remembering where the first station is so the
-    pick after the scroll can leave it out. Needs a valid FIRST anchor (the column rule's
-    reference); timeout 0 disables the detour."""
+    """FIRST ran out of time: switch to ALTERNATE with the first station stored as locked in its
+    own view (the column rule's reference and the point a switch back re-locks); the second
+    station is picked after the scroll down. Needs a valid FIRST lock; timeout 0 disables."""
     started = context.first_started_at
-    anchor = context.strategy_anchor
     if (context.gameplay_phase != GameplayPhase.FIRST or timeout <= 0 or started is None
-            or now - started < timeout or anchor is None
-            or context.target_viewport != context.viewport):
+            or now - started < timeout or context.strategy_anchor is None
+            or context.target_viewport != context.viewport or not context.red_icons):
         return False
-    context.gameplay_phase = GameplayPhase.FURTHEST
-    context.detour_point = anchor
+    context.gameplay_phase = GameplayPhase.ALTERNATE
+    context.detour_stations = [context.red_icons[0]]
+    context.detour_role = DetourRole.SECOND
+    context.detour_visits = 0
     context.strategy_anchor = context.target_viewport = None
     context.red_icons = []
     context.strategy_seek = False
@@ -561,13 +558,15 @@ def start_detour(context: FlowContext, now: float, timeout: float) -> bool:
 def detour_target(
     context: FlowContext, candidates: Iterable[MatchCandidate], *, tolerance: int, min_y: int,
 ) -> tuple[MatchCandidate | None, bool]:
-    """The furthest viable station (lowest row, then rightmost: the non-FIRST strategy_target
-    pick). A downward scroll moves the view straight up, so the first station can only be in its
-    old column at or above its old row; candidates there are used only when nothing else is
-    viable, and the second value says so (the caller then time-limits the pick)."""
-    viable = [c for c in candidates
-              if c.template_name.startswith(DETOUR_TEMPLATE_PREFIXES) and c.center[1] >= min_y]
-    first = context.detour_point
+    """The furthest candidate (lowest row, then rightmost: the non-FIRST strategy_target pick)
+    with room for its panel. Candidates must already be affordable: ALTERNATE asks vision for
+    stations showing a red icon only (station_targets(affordable=True)). A downward scroll moves the
+    view straight up, so the first station can only be in its old column at or above its old row;
+    candidates there are used only when nothing else is viable, and the second value says so (the
+    caller then time-limits the pick, or ignores it on a later turn)."""
+    viable = [c for c in candidates if c.center[1] >= min_y]
+    stored = context.detour_stations[DetourRole.FIRST] if context.detour_stations else None
+    first = None if stored is None else stored.center
     # ponytail: no camera tracking (unreliable on recorded pans); the window can also hold the
     # station just below the first, which is why a column pick only gets the fallback limit.
     in_column = [c for c in viable if first is not None
@@ -578,3 +577,36 @@ def detour_target(
         return target, False
     fallback = strategy_target(context, in_column)
     return fallback, fallback is not None
+
+
+def next_detour_role(context: FlowContext, visits_per_turn: int) -> DetourRole | None:
+    """The station to switch to, or None to stay: switch once the current station is done or has
+    had its visits this turn, as long as the other one is still being worked."""
+    stations = context.detour_stations
+    if context.gameplay_phase != GameplayPhase.ALTERNATE or len(stations) < len(DetourRole):
+        return None
+    other = DetourRole(1 - context.detour_role)
+    if stations[other] is None:
+        return None
+    if stations[context.detour_role] is None or context.detour_visits >= visits_per_turn:
+        return other
+    return None
+
+
+def count_detour_visit(context: FlowContext, now: float) -> None:
+    """A panel opened on the station being worked: one visit, and the turn's clock restarts. A
+    visit also ends any wait and the streak of turns without one."""
+    context.detour_visits += 1
+    context.detour_turn_at = now
+    context.detour_idle_turns = 0
+    context.detour_waiting = False
+
+
+def retire_detour_station(context: FlowContext) -> None:
+    """The station being worked is MAX or will not open: the other one is worked alone, and LAST
+    follows once neither is left (the middle pass covers a station that would not open)."""
+    stations = context.detour_stations
+    if context.detour_role < len(stations):
+        stations[context.detour_role] = None
+    if all(station is None for station in stations):
+        enter_last(context)

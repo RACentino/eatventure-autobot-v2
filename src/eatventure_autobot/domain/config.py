@@ -16,8 +16,7 @@ Measured inputs (live scrcpy unless noted; no purchases were made while measurin
   Work  minimum cost between two captures: red-X check 15, Open-button try 26, CONFIRM poll 36,
         hold miss-check 40, unlock try 46, box scan 53, verify round 86, target view 90,
         sampler step 16 ms
-  Logs  restaurant load, attempt -> confirmed: max 12.14 s (n=213, 0 unconfirmed); cold start
-        after an adb relaunch: last popup X <= 21.6 s (n=17 relaunches)
+  Logs  restaurant load, attempt -> confirmed: max 12.14 s (n=213, 0 unconfirmed)
   adb   devices <= 10, dumpsys <= 92, force-stop <= 160, screencap <= 802, monkey <= 1,341 ms
 Rules: a gap between two observations that must see different frames = F max - the minimum work
 between them; a gap whose repeated frame only repeats a harmless scan = 0. A blind wait before a
@@ -160,8 +159,8 @@ class BoxDetectionConfig:
     # with the same results.
     match_threads: int = 4
     # Most boxes one scan may click; 0 = no cap. A scan with MORE clickable matches than this is not
-    # a crate scene: nothing is clicked, the pass counts as idle (so the scroll, the stall probes
-    # and the dead-game check see it) and a "Box flood" line is logged. Evidence, 2026-11-09: in
+    # a crate scene: nothing is clicked, the pass counts as idle (so the scroll and the stall
+    # probes see it) and a "Box flood" line is logged. Evidence, 2026-11-09: in
     # 32,138 normal passes over 13 days none clicked more than 10 boxes, while a "box storm"
     # (01:34-06:20, 0 restaurants, 35,821 clicks) had passes of 13-90 matches scoring 0.93-0.94,
     # the same as real crates, so no confidence threshold can tell them apart. Ceiling: a real
@@ -442,7 +441,7 @@ class ScrollConfig:
     # drags (9 of 12 at interval 0.034). Settle 0.3 costs ~20 ms per scroll over 0.15 and doubles
     # the allowance to 72 samples (3.6 s of waits, 6 x the slowest rest), since the camera is rarely
     # at rest before 0.5 s anyway. Pause 0.05 >= interval, so the first still pair starts at the
-    # pause. The settle is also the liveness/anchor re-check pause in strategy FIND_RED_ICONS.
+    # pause. The settle is also the anchor re-check pause in strategy FIND_RED_ICONS.
     # Legacy caveat (strategy.enabled False): the legacy scroll waits only settle + pause (0.35 s)
     # before the box scan, while the camera may move for up to 0.6 s.
     interval_pause: float = 0.05
@@ -456,54 +455,31 @@ class ScrollConfig:
     # Repeats every multiple. 0 disables.
     stall_scrolls_before_alert: int = 150
     # Early, log-only probe: once per idle streak, at this many completed scrolls (~1.5 min), one
-    # INFO line says what box AND red-icon detection saw on the next scan. It never alerts and never
-    # triggers the dead-game relaunch (that stays at stall_scrolls_before_alert). The 150-scroll
-    # alert can't name a stall that is stopped by hand sooner (Oct 9: stopped at ~110 scrolls, so no
-    # probe data existed); healthy streaks of this length are ~3 a day. 0 disables.
+    # INFO line says what box AND red-icon detection saw on the next scan. It never alerts. The
+    # 150-scroll alert can't name a stall that is stopped by hand sooner (Oct 9: stopped at ~110
+    # scrolls, so no probe data existed); healthy streaks of this length are ~3 a day. 0 disables.
     stall_probe_scrolls: int = 30
 
 
 @dataclass(frozen=True, slots=True)
-class GameRecoveryConfig:
-    """Revive a dead game over adb. The 09-30 logs held two stalls (39 and 21 min) where the stall
-    probe saw a static frame (dark, or bright and frozen; mean-abs-diff 0.06-0.86 over minutes) and
-    the bot scrolled for nothing until a human stopped it."""
+class DeviceConfig:
+    """The selected phone over adb: which device, the scrcpy window started at Z start, and the
+    log-only Android focus check. The dead-game relaunch and frozen-mirror repair that lived here
+    were removed on 2026-12-03: over 75.9 h they relaunched the game 79 times and kept the bot
+    stopped >= 17.1 h (22.5 %), judging a frozen picture as a dead game."""
 
-    enabled: bool = True
     adb_path: str = "adb"
     device_serial: str | None = None
     scrcpy_path: str = "scrcpy"
-    # Strategy liveness: no thumbnail change >= static_recent_delta across FIND passes for this
-    # long queues a relaunch (force-stop + cold start). static_recent_delta (3.0, unchanged) is
-    # validated only at 5-minute spacing: bot.log frame_delta_5m, n=1,997, healthy p1 4.7. One busy
-    # farm crossed 3.0 within 0.35 s (149/149 live references), but a calm fresh restaurant was not
-    # measurable, and a false trip force-stops the game while a late trip costs minutes on a rare
-    # real freeze, so the window stays at the validated 300 s. That is also above the minimum the
-    # flow needs (an ignored red X: suppress 29.5 + one storm 1.53, x 1.5 = 46.5 s).
-    stale_after_seconds: float = 300.0
-    # The game's package is found once at start: the single installed package whose id contains
-    # this (case-insensitive). Zero or several matches disable relaunch rather than guess.
-    # Checked on the real phone (09-30): the game is com.hwqgrhhjfd.idlefastfood. "eatventure"
-    # matches nothing there, and "food" also matches com.global.foodpanda.android.
+    # The game's package is found once at start, for the log-only focus check: the single
+    # installed package whose id contains this (case-insensitive). Zero or several matches turn
+    # the focus log off rather than guess. Checked on the real phone (09-30): the game is
+    # com.hwqgrhhjfd.idlefastfood. "eatventure" matches nothing there, and "food" also matches
+    # com.global.foodpanda.android.
     package_hint: str = "idlefastfood"
-    # Mean-abs-diff on a 64x36 gray thumbnail between the first scan of an idle streak and the
-    # scan at the stall alert (~7.5 min later). A live farm animates; measured static frames 0.86.
-    static_frame_delta: float = 1.5
-    # The same measure against a RECENT scan of the streak (the early-probe scan, then the previous
-    # alert's scan) instead of its first one. The first scan can predate the freeze: on 2026-10-16
-    # a New Level panel dimmed and stopped the screen after it (delta vs streak start 78-82, "alive"
-    # on all 48 alerts, 8.7 h lost) while consecutive scans differed by 0.4-1.5. Healthy farms
-    # measured >= 5.4 (n=1,663 five-minute samples, median ~37), so 3.0 keeps ~2x margin each side.
-    static_recent_delta: float = 3.0
-    # Length of the recovery window after the launch command: the main flow stays suspended for
-    # all of it, and only the red-X rule runs (cold start + any popups); see _recover_popups.
-    # From the 17 logged relaunches: the last cold-start popup X came <= 21.6 s after the relaunch
-    # line (every window ended "screen changing"). 1.5 x 21.6 + close settle 0.18 + the 5 s
-    # _RECOVERY_TAIL_SECONDS verdict = 37.6 -> 38.0. Runs only after a dead-game relaunch.
-    relaunch_settle_seconds: float = 38.0
-    # Pause between X scans when no X is on screen (recovery window), also the scrcpy-window poll
-    # at startup: F max 123 - minimum X check 15 = 108 -> 0.108, so each scan reads a new frame.
-    recovery_poll_seconds: float = 0.108
+    # The scrcpy-window poll at startup (_prepare_mirror): F max 123 - minimum X check 15 = 108
+    # -> 0.108, so each poll reads a new frame.
+    mirror_poll_seconds: float = 0.108
     # Per adb call, and the wait for a launched scrcpy window (_prepare_mirror polls for
     # command_timeout) or for one to exit. Slowest measured adb call: monkey 1,341 ms (n=20,
     # no-op package); screencap 802 ms. scrcpy's cold start could not be timed without stopping
@@ -514,8 +490,9 @@ class GameRecoveryConfig:
     command_timeout: float = 10.0
     # The 1 Hz device check (adb devices + dumpsys window displays, ~70-106 ms measured) runs on a
     # background thread while the bot runs; the step reads its latest result instead of blocking.
-    # Reactions (disconnect, relaunch, stop) stay on the bot thread. A result older than 2.5 s, or a
-    # forced check, still runs the adb calls synchronously. False = the old blocking check.
+    # The disconnect reaction stays on the bot thread. The thread also runs the log-only Android
+    # focus check, so False turns that log off. A result older than 2.5 s, or a forced check,
+    # still runs the adb call synchronously. False = the old blocking check.
     background_device_poll: bool = True
 
 
@@ -546,8 +523,8 @@ class ResumeConfig:
 
 @dataclass(frozen=True, slots=True)
 class CloseButtonConfig:
-    """The red X that closes boot/event popups (the Offline Earnings dialog after a relaunch), which
-    takes priority over every handler except the hard-locked New Level flow."""
+    """The red X that closes boot/event popups (e.g. the Offline Earnings dialog), which takes
+    priority over every handler except the hard-locked New Level flow."""
 
     enabled: bool = True
     template_names: tuple[str, ...] = ("redX",)
@@ -658,27 +635,34 @@ class StrategyConfig:
     # verify rounds are >= 86 + 50 = 136 ms apart (always a new frame); a target view itself takes
     # >= 90 ms, so the views get no added wait. Replay result: see ScrollConfig.
     target_observation_interval: float = 0.05
-    # A station panel UNKNOWN for upgrade_station.search_attempts reads in a row resets the
-    # station search in-flow (no stop) for one episode this long with no completed hold; past it,
-    # the self-stop + auto-resume takes over. After a cash unlock the game ignores taps on the new
-    # station for a while: bot.log 2026-12-02, 7 unlocks, taps 8.1-20.5 s after the unlock opened
-    # nothing, taps at 26.5 and 36.6 s worked. 2 x the slowest success (36.6 s) -> 75.0.
-    unknown_panel_reset_seconds: float = 75.0
-    # Camera-localization errors on a live screen (panel did not close, gesture limit, camera did
-    # not settle, sweep exhausted, station unobservable) use the same in-flow reset and window
-    # instead of an immediate self-stop, which cost ~62 s each (resume idle counts from the stop).
-    # False restores the immediate self-stop.
+    # Camera-localization errors (panel did not close, gesture limit, camera did not settle,
+    # sweep exhausted, station unobservable) reset the station search in-flow, as a station panel
+    # UNKNOWN for upgrade_station.search_attempts reads in a row always does, instead of an
+    # immediate self-stop, which cost ~62 s each (resume idle counts from the stop).
+    # False restores the immediate self-stop for these errors.
     viewport_error_reset: bool = True
     # Owner rule: a first station not MAX this many seconds (wall clock) after its first selection
-    # in a restaurant is left for the furthest viable station below it, then LAST, then the middle
-    # pass (which finishes the first station too). Checked at the next station selection, so a
-    # running hold ends first. 0 disables the detour.
+    # in a restaurant makes the bot alternate between it and the furthest viable station below it
+    # (the second station) until both are MAX, then LAST, then the middle pass. Checked at the next
+    # station selection, so a running hold ends first. 0 disables the detour. While alternating it
+    # is also each station's limit without an opened panel: past it the station is handed to the
+    # middle pass, in-flow. A cash unlock makes the game ignore taps on the new station for a while
+    # (bot.log 2026-12-02, 7 unlocks: taps 8.1-20.5 s after the unlock opened nothing, taps at 26.5
+    # and 36.6 s worked), well inside this limit.
     first_station_timeout_seconds: float = 120.0
-    # Station scroll-down gestures (cursor drag up, ~ScrollConfig.pixel_step each) before the
-    # furthest viable station is picked; 0 picks from the current view.
-    first_detour_scrolls: int = 1
+    # Station scroll gestures (~ScrollConfig.pixel_step each) from the first station's view down to
+    # the second station's (cursor drag up), and back up (cursor drag down). Each switch re-locks
+    # the station at its stored point (dead reckoning: a cash-gated first station shows no arrow to
+    # re-detect), so the two counts must bring the camera back to about the same view; tune them
+    # against a measured round trip. 0 down picks the second from the first station's own view.
+    first_detour_scrolls_down: int = 1
+    first_detour_scrolls_up: int = 1
+    # Station panels opened on one station before switching to the other (the owner's "one visit
+    # each"). A visit is a panel that opened (MAX, affordable or greyed), not an ignored tap.
+    first_detour_visits: int = 1
     # The detour's only viable stations can sit in the first station's column at or above its old
-    # row: that may be the first station itself, so one of them gets this long, then LAST.
+    # row: that may be the first station itself, so there is no alternation; that station gets this
+    # long, then LAST.
     first_detour_fallback_seconds: float = 30.0
 
 
@@ -707,7 +691,7 @@ class BotConfig:
     scroll: ScrollConfig = field(default_factory=ScrollConfig)
     telegram: TelegramConfig = TelegramConfig()
     forbidden_zones: ForbiddenZoneConfig = field(default_factory=ForbiddenZoneConfig)
-    game_recovery: GameRecoveryConfig = field(default_factory=GameRecoveryConfig)
+    device: DeviceConfig = field(default_factory=DeviceConfig)
     close_button: CloseButtonConfig = field(default_factory=CloseButtonConfig)
     resume: ResumeConfig = field(default_factory=ResumeConfig)
     strategy: StrategyConfig = field(default_factory=StrategyConfig)

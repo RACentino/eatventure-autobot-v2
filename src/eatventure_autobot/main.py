@@ -23,7 +23,7 @@ from eatventure_autobot.notifier import create_notifier
 from eatventure_autobot.notifier.desktop import notify_desktop
 from eatventure_autobot.runtime.bot import EatventureBot, _config_fingerprint
 from eatventure_autobot.runtime.config_factory import build_default_config
-from eatventure_autobot.runtime.game_recovery import GameLauncher
+from eatventure_autobot.runtime.device import DeviceLink
 from eatventure_autobot.runtime.progress import ProgressLedger, candidate_identity
 from eatventure_autobot.runtime.vision import GameVision
 
@@ -66,7 +66,7 @@ def build_bot(config: BotConfig) -> EatventureBot:
     input_controller = create_input_controller(
         capture, config.input_timing, static_zones, stop_event
     )
-    launcher = GameLauncher(config.game_recovery)
+    link = DeviceLink(config.device)
     fingerprint = _config_fingerprint(config)
     identity, revision = candidate_identity(config, fingerprint)
     progress = ProgressLedger(
@@ -80,7 +80,7 @@ def build_bot(config: BotConfig) -> EatventureBot:
         input_controller,
         create_notifier(config.telegram),
         stop_event,
-        game_launcher=launcher,
+        device_link=link,
         desktop_notifier=notify_desktop,
         progress=progress,
     )

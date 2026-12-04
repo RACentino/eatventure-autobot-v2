@@ -122,10 +122,6 @@ class TelegramNotifier:
             f"{level_number}. restaurant completed! Time spent: {minutes:02d}:{seconds:02d}"
         )
 
-    def notify_game_relaunch(self, succeeded: bool, minutes: float) -> None:
-        outcome = "relaunch OK" if succeeded else "relaunch FAILED"
-        self.send_message(f"Game looked dead for {minutes:.0f} min: {outcome}")
-
     def notify_bot_self_stopped(self, reason: str, minutes: float) -> None:
         self.send_message(f"Bot stopped itself (ran {minutes:.0f} min): {reason}")
 

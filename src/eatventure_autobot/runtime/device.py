@@ -1,8 +1,7 @@
-"""Revive a dead game over adb. The runner is injectable so tests never touch a phone; the real
-one runs adb without a shell, with a timeout, and never raises."""
+"""The selected phone over adb: device selection, scrcpy mirror binding at startup and a log-only
+Android focus check. The runner is injectable so tests never touch a phone; the real one runs adb
+without a shell, with a timeout, and never raises."""
 
-import base64
-import binascii
 import logging
 import re
 import subprocess
@@ -11,7 +10,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from eatventure_autobot.domain.config import GameRecoveryConfig
+from eatventure_autobot.domain.config import DeviceConfig
 from eatventure_autobot.domain.errors import CaptureError
 
 logger = logging.getLogger(__name__)
@@ -68,8 +67,8 @@ def run_adb(argv: Sequence[str], timeout: float) -> tuple[int, str]:
     return done.returncode, done.stdout + done.stderr
 
 
-class GameLauncher:
-    def __init__(self, config: GameRecoveryConfig, runner: Runner = run_adb) -> None:
+class DeviceLink:
+    def __init__(self, config: DeviceConfig, runner: Runner = run_adb) -> None:
         self._config = config
         self._run = runner
         self.package: str | None = None
@@ -79,6 +78,7 @@ class GameLauncher:
         self._mirror_identity: DeviceIdentity | None = None
         self._external_mirror_pid: int | None = None
         self._external_mirror_identity: DeviceIdentity | None = None
+        self._focus_state: str | None = None  # last logged log_focus() verdict
 
     def mirror_bound(self) -> bool:
         if self._external_mirror_pid is not None:
@@ -202,30 +202,16 @@ class GameLauncher:
             raise RuntimeError("No device selected")
         return [self._config.adb_path, "-s", self.serial, *args]
 
-    def capture_device_png(self) -> bytes | None:
-        """Read the selected phone independently of scrcpy; no input or shared-server changes."""
-        if self.serial is None:
-            return None
-        code, output = self._run(
-            self._adb("shell", "screencap -p | base64"), self._config.command_timeout,
-        )
-        if code:
-            return None
-        try:
-            image = base64.b64decode("".join(output.split()), validate=True)
-        except (ValueError, binascii.Error):
-            return None
-        return image if image.startswith(b"\x89PNG\r\n\x1a\n") else None
-
     def detect_package(self) -> bool:
-        """Pick the one installed package matching package_hint. Ambiguity disables relaunch."""
+        """Pick the one installed package matching package_hint, for the focus log. Ambiguity
+        turns the focus log off rather than guess."""
         if self.serial is None and not self.select_device():
             return False
         code, output = self._run(self._adb("shell", "pm", "list", "packages"),
                                  self._config.command_timeout)
         if code != 0:
             logger.error(
-                "Game relaunch unavailable: 'adb shell pm list packages' failed: %s",
+                "Android focus log off: 'adb shell pm list packages' failed: %s",
                 output.strip(),
             )
             return False
@@ -239,49 +225,36 @@ class GameLauncher:
         )
         if len(found) != 1:
             logger.error(
-                "Game relaunch disabled: %d packages match '%s': %s",
+                "Android focus log off: %d packages match '%s': %s",
                 len(found),
                 self._config.package_hint,
                 ", ".join(found) or "none",
             )
             return False
         if not _PACKAGE_NAME.fullmatch(found[0]):
-            logger.error("Game relaunch disabled: %r is not a valid Android package name", found[0])
+            logger.error("Android focus log off: %r is not a valid Android package name", found[0])
             return False
         self.package = found[0]
-        logger.info("Game relaunch armed for package %s", self.package)
+        logger.info("Android focus log armed for package %s", self.package)
         return True
 
-    def game_foreground(self) -> bool:
-        """Check Android independently of a mirror that can still show an old game frame."""
+    def log_focus(self) -> None:
+        """Log-only: one INFO line whenever Android's answer to "is the game in front?" changes,
+        with every mCurrentFocus line as evidence. It never stops or pauses anything: on
+        2026-12-02 both "game left the foreground" stops were false alarms, the game on screen."""
         if self.package is None or self.serial is None:
-            return False
+            return
         code, output = self._run(self._adb("shell", "dumpsys", "window", "displays"),
                                  self._config.command_timeout)
-        # Older display dumps omit this field; an explicit null/other focus is authoritative.
+        # Older display dumps omit this field.
         if code == 0 and "mCurrentFocus=" not in output:
             code, output = self._run(self._adb("shell", "dumpsys", "window"),
                                      self._config.command_timeout)
-        focused = [line for line in output.splitlines() if "mCurrentFocus=Window{" in line]
-        return code == 0 and len(focused) == 1 and f" {self.package}/" in focused[0]
-
-    def relaunch(self, cancelled: threading.Event | None = None) -> bool:
-        """Force-stop then launch. A frozen app needs the stop; a crashed one ignores it."""
-        if self.package is None or self.serial is None:
-            return False
-        timeout = self._config.command_timeout
-        steps = (
-            self._adb("shell", "am", "force-stop", self.package),
-            self._adb("shell", "monkey", "-p", self.package)
-            + ["-c", "android.intent.category.LAUNCHER", "1"],
-        )
-        for argv in steps:
-            if cancelled is not None and cancelled.is_set():
-                return False
-            code, output = self._run(argv, timeout)
-            if code != 0:
-                logger.error(
-                    "Game relaunch step failed (%s): %s", " ".join(argv[1:]), output.strip()
-                )
-                return False
-        return True
+        # Every focus line, null and multi-display ones included: a second display's line made the
+        # old exactly-one-line verdict False while the game was in front.
+        focused = [line.strip() for line in output.splitlines() if "mCurrentFocus=" in line]
+        state = (f"adb exit {code}" if code else
+                 f"game in front={any(f' {self.package}/' in line for line in focused)}")
+        if state != self._focus_state:
+            self._focus_state = state
+            logger.info("Android focus: %s | %s", state, " ; ".join(focused) or "no focus line")

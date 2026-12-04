@@ -7,7 +7,7 @@ via reset_run)."""
 from collections import deque
 from dataclasses import dataclass, field
 
-from eatventure_autobot.domain.state import GameplayPhase
+from eatventure_autobot.domain.state import DetourRole, GameplayPhase
 from eatventure_autobot.domain.types import MatchCandidate, Point
 
 # Verified from both repos' red-icon priority bookkeeping: remember at most 24 productive rows,
@@ -44,18 +44,32 @@ class FlowContext:
     strategy_scrolls: int = 0
     strategy_stationary_count: int = 0
     strategy_reanchored: bool = False
-    strategy_waiting_liveness: bool = False
     strategy_unknown_panels: int = 0
     strategy_anchor: Point | None = None
-    # First-station timeout detour (strategy.first_station_timeout_seconds). first_started_at: the
-    # wall clock of FIRST's first lock in this restaurant. detour_point: the first station's anchor
-    # in the view before the detour scroll (the column rule's reference). detour_lock: the detour
-    # station once picked, re-locked after a reset on a still camera. detour_deadline: set only
-    # when the detour had to fall back to a station in the first station's column.
+    # First-station timeout alternation (strategy.first_station_timeout_seconds). first_started_at:
+    # the wall clock of FIRST's first lock in this restaurant. detour_stations, indexed by
+    # DetourRole: each station as locked in its own view (the stored point a switch re-locks);
+    # one entry until the second station is picked, None once that station is MAX or lost.
+    # detour_role: the station being worked. detour_visits: panels opened on it this turn.
+    # detour_same_view: the scroll down did not move, so both stations share one view and
+    # switches do not scroll. detour_deadline: set only when the second station had to come from
+    # the first station's column (no alternation then). detour_turn_at: when the station being
+    # worked became current or last opened a panel (its first_station_timeout_seconds limit counts
+    # from here). detour_search_scrolls: gestures spent looking for a view whose camera offset to
+    # the stored one could not be measured.
     first_started_at: float | None = None
-    detour_point: Point | None = None
-    detour_lock: MatchCandidate | None = None
+    detour_stations: list[MatchCandidate | None] = field(default_factory=list)
+    detour_role: DetourRole = DetourRole.SECOND
+    detour_visits: int = 0
+    detour_same_view: bool = False
     detour_deadline: float | None = None
+    detour_turn_at: float | None = None
+    detour_search_scrolls: int = 0
+    # detour_waiting: the station whose turn it is showed no red icon at the last check, so the bot
+    # waits on this view instead of tapping it. detour_idle_turns: turns in a row that ended
+    # without a visit (two leave for LAST).
+    detour_waiting: bool = False
+    detour_idle_turns: int = 0
     maxed_positions: set[Point] = field(default_factory=set)
     transition_pending: bool = False
     transition_departed: bool = False
@@ -136,14 +150,10 @@ class FlowContext:
     # by stop(): running seconds do not grow while stopped.
     level_start_mark: LevelMark = field(default_factory=LevelMark)
     nl_first_mark: LevelMark | None = None
-    # Dead-game recovery (see EatventureBot._relaunch_game): adb relaunches sent / that failed.
-    relaunches: int = 0
-    relaunch_failures: int = 0
     # Red-X popup rule (see EatventureBot._dismiss_popup): X's tapped, and times the rule stood
     # down after repeated taps on one spot.
     close_clicks: int = 0
     close_suppressed: int = 0
-    recovery_taps: int = 0  # X's tapped inside the recovery window (also counted in close_clicks)
     close_positions: dict[Point, int] = field(default_factory=dict)  # taps per X position
 
     oscillation_cycle_index: int = 1
@@ -171,9 +181,15 @@ class FlowContext:
         self.clear_detour()
 
     def clear_detour(self) -> None:
-        self.detour_point = None
-        self.detour_lock = None
+        self.detour_stations = []
+        self.detour_role = DetourRole.SECOND
+        self.detour_visits = 0
+        self.detour_same_view = False
         self.detour_deadline = None
+        self.detour_turn_at = None
+        self.detour_search_scrolls = 0
+        self.detour_waiting = False
+        self.detour_idle_turns = 0
 
     def invalidate_viewport(self) -> None:
         self.viewport += 1
