@@ -67,6 +67,22 @@ _POSITIONAL_GLYPH_MAX_WING_FRACTION = 0.2
 _POSITIONAL_PARTIAL_ROW_TOLERANCE = 4
 _POSITIONAL_PARTIAL_RED_FRACTION = (0.1, 0.65)
 _POSITIONAL_PARTIAL_INTERIOR_SCALE = 0.8
+# The white up-arrow glyph inside a red station arrow (any hue, low saturation, high value).
+_ARROW_GLYPH_WHITE = (np.array((0, 0, 230)), np.array((179, 45, 255)))
+_POSITIONAL_ARROW_ASPECT = (0.75, 1.25)  # width / height, exclusive
+_POSITIONAL_FOOTPRINT_ASPECT = (0.7, 2.25)  # width / height, inclusive
+_POSITIONAL_MIN_DASH_STARTS = 2  # dash starts along one side of a dashed footprint border
+# Camera matching: the smallest comparable world region, and the ORB/RANSAC acceptance rules.
+_VIEWPORT_MIN_REGION_PX = 32
+_ORB_RATIO_TEST = 0.75
+_ORB_MIN_MATCHES = 10
+_ORB_MIN_INLIER_SHARE = 0.5
+_VIEWPORT_STABLE_PIXEL_DIFF = 3  # grey levels; a background pixel this close did not move
+# A panel containing the held point can have its centre this far (px) from that point.
+_PANEL_CENTER_REACH = (75, 85)
+_BOOST_HEADER_REGION = BoundingBox(75, 25, 175, 48)  # where an active x48/x480 boost shows
+_STATION_MARKER_NMS_IOU = 0.3
+_STATION_MARKER_MIN_DISTANCE = 15
 
 
 def _station_outline(frame: np.ndarray) -> np.ndarray:
@@ -82,18 +98,27 @@ def _dashed_footprint_border(outline: np.ndarray) -> bool:
     for profile in profiles:
         joined = cv2.morphologyEx(np.asarray(profile, dtype=np.uint8)[None, :], cv2.MORPH_CLOSE,
                                  np.ones((1, 2), dtype=np.uint8))
-        if np.count_nonzero(np.diff(joined.ravel().astype(np.int8), prepend=0) > 0) >= 2:
+        dash_starts = np.count_nonzero(np.diff(joined.ravel().astype(np.int8), prepend=0) > 0)
+        if dash_starts >= _POSITIONAL_MIN_DASH_STARTS:
             dashed_sides += 1
     return dashed_sides >= _POSITIONAL_FOOTPRINT_MIN_DASHED_SIDES
+
+
+def _glyph_sized(width: int, height: int, area: int) -> bool:
+    return (_POSITIONAL_GLYPH_WIDTH[0] <= width <= _POSITIONAL_GLYPH_WIDTH[1]
+            and _POSITIONAL_GLYPH_HEIGHT[0] <= height <= _POSITIONAL_GLYPH_HEIGHT[1]
+            and area >= _POSITIONAL_GLYPH_MIN_AREA)
+
+
+def _arrow_glyph_white(hsv: np.ndarray, left: int, top: int, width: int, height: int) -> np.ndarray:
+    return cv2.inRange(hsv[top:top + height, left:left + width], *_ARROW_GLYPH_WHITE)
 
 
 def _up_arrow_glyph(white: np.ndarray) -> bool:
     height, width = white.shape
     _count, _labels, components, _centers = cv2.connectedComponentsWithStats(white)
     for left, top, glyph_width, glyph_height, area in components[1:]:
-        if not (_POSITIONAL_GLYPH_WIDTH[0] <= glyph_width <= _POSITIONAL_GLYPH_WIDTH[1]
-                and _POSITIONAL_GLYPH_HEIGHT[0] <= glyph_height <= _POSITIONAL_GLYPH_HEIGHT[1]
-                and area >= _POSITIONAL_GLYPH_MIN_AREA):
+        if not _glyph_sized(glyph_width, glyph_height, area):
             continue
         if max(abs(left + glyph_width / 2 - width / 2),
                abs(top + glyph_height / 2 - height / 2)) > _POSITIONAL_GLYPH_CENTER_TOLERANCE:
@@ -121,13 +146,10 @@ def _localized_arrow_contours(red: np.ndarray, hsv: np.ndarray) -> list[np.ndarr
             continue
         if width < _POSITIONAL_GLYPH_WIDTH[0] or height < _POSITIONAL_GLYPH_HEIGHT[0]:
             continue
-        white = cv2.inRange(hsv[top:top + height, left:left + width],
-                           np.array((0, 0, 230)), np.array((179, 45, 255)))
+        white = _arrow_glyph_white(hsv, left, top, width, height)
         _count, _labels, components, _centers = cv2.connectedComponentsWithStats(white)
         for glyph_left, glyph_top, glyph_width, glyph_height, area in components[1:]:
-            if not (_POSITIONAL_GLYPH_WIDTH[0] <= glyph_width <= _POSITIONAL_GLYPH_WIDTH[1]
-                    and _POSITIONAL_GLYPH_HEIGHT[0] <= glyph_height <= _POSITIONAL_GLYPH_HEIGHT[1]
-                    and area >= _POSITIONAL_GLYPH_MIN_AREA):
+            if not _glyph_sized(glyph_width, glyph_height, area):
                 continue
             center_x = left + glyph_left + glyph_width // 2
             center_y = top + glyph_top + glyph_height // 2
@@ -172,7 +194,7 @@ def _partial_arrow_targets(
                 _POSITIONAL_PARTIAL_RED_FRACTION[1]
             ):
                 continue
-            target = _shifted(MatchCandidate("stationPosition", 0.0,
+            target = shifted_candidate(MatchCandidate("stationPosition", 0.0,
                 (round(float(circle_x)), round(float(circle_y))),
                 BoundingBox(left, upper, right, lower)), *offset)
             if 0 <= target.center[0] < red.shape[1]:
@@ -180,7 +202,7 @@ def _partial_arrow_targets(
     return targets
 
 
-def _shifted(candidate: MatchCandidate, dx: int, dy: int) -> MatchCandidate:
+def shifted_candidate(candidate: MatchCandidate, dx: int, dy: int) -> MatchCandidate:
     """A candidate found inside a cropped area, expressed in full-frame coordinates."""
     box = candidate.bounding_box
     return MatchCandidate(
@@ -217,6 +239,7 @@ class GameVision:
 
     def load_templates(self) -> list[str]:
         """Try configured assets and report load failures. Startup checks required templates."""
+        self._loaded.clear()
         self._panel_cache = None
         self._panel_template_sizes.clear()
         baseline = self._required_template_names()
@@ -265,8 +288,9 @@ class GameVision:
                     strategy.city_continue_template]
         active_red_icons = self._active_red_icon_template_names()
         missing = [name for name in required if name not in self._loaded]
-        if not any(name in self._loaded for name in active_red_icons):
-            missing.append("RedIcon*")
+        minimum = 1 if self.fast_red_icon_mode else self._config.red_icon.min_matches
+        if len(set(active_red_icons)) < minimum:
+            missing.append(f"RedIcon* (need {minimum} distinct variants)")
         if self._config.strategy.enabled:
             missing.extend(name for name in (*strategy.max_templates, strategy.locked_template,
                 strategy.panel_template, strategy.unlock_panel_template, *strategy.marker_templates,
@@ -341,7 +365,12 @@ class GameVision:
         return screen_x - bounds.left, screen_y - bounds.top
 
     def close(self) -> None:
-        self._capture.close()
+        try:
+            close_matcher = getattr(self._matcher, "close", None)
+            if close_matcher is not None:
+                close_matcher()
+        finally:
+            self._capture.close()
 
     # --- single-template reads -----------------------------------------------------------
 
@@ -438,8 +467,9 @@ class GameVision:
         config = self._config.strategy
         names = (config.panel_template, config.unlock_panel_template)
         # A panel containing the held point can have its center offset from that point.
+        reach_x, reach_y = _PANEL_CENTER_REACH
         centers = None if near is None else BoundingBox(
-            near.x_min - 75, near.y_min - 85, near.x_max + 75, near.y_max + 85,
+            near.x_min - reach_x, near.y_min - reach_y, near.x_max + reach_x, near.y_max + reach_y,
         )
         pixels, crop_x, crop_y = self._panel_pixels(frame, centers, names)
         cache_key = (frame.shape, near, config)
@@ -484,10 +514,7 @@ class GameVision:
     ) -> StationPanel:
         config = self._config.strategy
         tolerance = self._config.upgrade_station.disappear_position_tolerance_px
-        near = (None if held_position is None else BoundingBox(
-            held_position[0] - tolerance, held_position[1] - tolerance,
-            held_position[0] + tolerance + 1, held_position[1] + tolerance + 1,
-        ))
+        near = None if held_position is None else BoundingBox.around(held_position, tolerance)
         region = (self.station_panel_bounds(frame) if near is None
                   else self.station_panel_bounds(frame, near=near))
         if region is None:
@@ -564,7 +591,7 @@ class GameVision:
         margin = before.shape[1] // 6
         bottom = min(before.shape[0], self._config.capture_regions.max_search_y)
         regions = [frame[_WORLD_SEARCH_TOP:bottom, margin:-margin] for frame in (before, after)]
-        if min(regions[0].shape[:2]) < 32:
+        if min(regions[0].shape[:2]) < _VIEWPORT_MIN_REGION_PX:
             return None
         gray = [cv2.cvtColor(region, cv2.COLOR_BGR2GRAY).astype(np.float32) for region in regions]
         if any(float(image.std()) < 1.0 for image in gray):
@@ -607,8 +634,8 @@ class GameVision:
                 continue
             matches = cv2.BFMatcher(cv2.NORM_HAMMING).knnMatch(features[0][1], features[1][1], k=2)
             good = [pair[0] for pair in matches
-                    if len(pair) == 2 and pair[0].distance < 0.75 * pair[1].distance]
-            if len(good) < 10:
+                    if len(pair) == 2 and pair[0].distance < _ORB_RATIO_TEST * pair[1].distance]
+            if len(good) < _ORB_MIN_MATCHES:
                 continue
             source = np.asarray([features[0][0][match.queryIdx].pt for match in good],
                                 dtype=np.float32)
@@ -620,7 +647,7 @@ class GameVision:
             if transform is None or inliers is None or not np.isfinite(transform).all():
                 continue
             supported = inliers.ravel().astype(bool)
-            if supported.sum() < 10 or supported.mean() < 0.5:
+            if supported.sum() < _ORB_MIN_MATCHES or supported.mean() < _ORB_MIN_INLIER_SHARE:
                 continue
             if not pan and np.any(np.ptp(source[supported], axis=0) < (width / 2, height / 2)):
                 continue
@@ -635,7 +662,7 @@ class GameVision:
         bottom = min(before.shape[0], self._config.capture_regions.max_search_y)
         images = [cv2.cvtColor(frame[top:bottom], cv2.COLOR_BGR2GRAY)
                   for frame in (before, after)]
-        stable = (cv2.absdiff(*images) <= 3).astype(np.uint8) * 255
+        stable = (cv2.absdiff(*images) <= _VIEWPORT_STABLE_PIXEL_DIFF).astype(np.uint8) * 255
         height, width = stable.shape
         zones = self._config.forbidden_zones
         for zone in (*zones.numbered_zones, zones.click_zone, *zones.event_zone_options.values()):
@@ -647,7 +674,7 @@ class GameVision:
 
     def positional_station_targets(self, frame: np.ndarray) -> list[MatchCandidate]:
         """Template-independent footprints and arrow shapes, ordered by world position."""
-        bottom = self._world_bottom(frame)
+        bottom = self.world_bottom(frame)
         if bottom <= _WORLD_SEARCH_TOP:
             return []
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
@@ -678,7 +705,7 @@ class GameVision:
                 targets.append(target)
         return targets
 
-    def _world_bottom(self, frame: np.ndarray) -> int:
+    def world_bottom(self, frame: np.ndarray) -> int:
         return int(min(frame.shape[0], self._config.red_icon_zones.new_level_zone.y_min,
                        self._config.red_icon_zones.upgrade_zone.y_min))
 
@@ -694,18 +721,16 @@ class GameVision:
             left, top, width, height = cv2.boundingRect(contour)
             if not (_POSITIONAL_ARROW_SIZE[0] <= width <= _POSITIONAL_ARROW_SIZE[1]
                     and _POSITIONAL_ARROW_SIZE[0] <= height <= _POSITIONAL_ARROW_SIZE[1]
-                    and 0.75 < width / height < 1.25
+                    and _POSITIONAL_ARROW_ASPECT[0] < width / height < _POSITIONAL_ARROW_ASPECT[1]
                     and top > _WORLD_SEARCH_TOP and top + height < bottom):
                 continue
             perimeter = cv2.arcLength(contour, True)
             if (perimeter == 0 or 4 * math.pi * cv2.contourArea(contour) / perimeter ** 2
                     < _POSITIONAL_ARROW_MIN_ROUNDNESS):
                 continue
-            white = cv2.inRange(hsv[top:top + height, left:left + width],
-                               np.array((0, 0, 230)), np.array((179, 45, 255)))
-            if not _up_arrow_glyph(white):
+            if not _up_arrow_glyph(_arrow_glyph_white(hsv, left, top, width, height)):
                 continue
-            arrow = _shifted(MatchCandidate(
+            arrow = shifted_candidate(MatchCandidate(
                 "stationPosition", 0.0, (left + width // 2, top + height // 2),
                 BoundingBox(left, top, left + width, top + height),
             ), *self._config.red_icon.offset)
@@ -723,7 +748,8 @@ class GameVision:
         if not (_POSITIONAL_FOOTPRINT_MIN_SIZE[0] <= width <= _POSITIONAL_FOOTPRINT_MAX_SIZE[0]
                 and _POSITIONAL_FOOTPRINT_MIN_SIZE[1] <= height
                 <= _POSITIONAL_FOOTPRINT_MAX_SIZE[1]
-                and 0.7 <= width / height <= 2.25
+                and (_POSITIONAL_FOOTPRINT_ASPECT[0] <= width / height
+                     <= _POSITIONAL_FOOTPRINT_ASPECT[1])
                 and top > _WORLD_SEARCH_TOP and top + height < bottom
                 and left > 0 and left + width < frame.shape[1]):
             return None
@@ -750,7 +776,7 @@ class GameVision:
         match below, so its name alone says nothing about affordability)."""
         config = self._config.strategy
         # The legacy scan cap excludes valid edge stations; the footer bounds the world.
-        bottom = self._world_bottom(frame)
+        bottom = self.world_bottom(frame)
         if bottom <= _WORLD_SEARCH_TOP:
             return []
         markers = [name for name in config.marker_templates if name in self._loaded]
@@ -762,12 +788,13 @@ class GameVision:
             for built, names in groupby(markers, key=lambda name: name.startswith("stationBuilt")):
                 found = self._matcher.find_candidates_across_templates(
                     frame if built else border, tuple(names),
-                    _BUILT_STATION_MIN_CONFIDENCE if built else config.marker_threshold, 15, None,
+                    _BUILT_STATION_MIN_CONFIDENCE if built else config.marker_threshold,
+                    _STATION_MARKER_MIN_DISTANCE, None,
                     search_region=BoundingBox(0, _WORLD_SEARCH_TOP, frame.shape[1], bottom),
                 )
                 targets.extend(candidate for candidate in found
                                if candidate.bounding_box.y_max <= bottom)
-            targets = self._matcher.suppress_overlaps(targets, 0.3)
+            targets = self._matcher.suppress_overlaps(targets, _STATION_MARKER_NMS_IOU)
         offset_x, offset_y = self._config.red_icon.offset
         margin = self._config.red_icon.fast_min_distance
         region = BoundingBox(-offset_x - margin, _WORLD_SEARCH_TOP - offset_y - margin,
@@ -784,7 +811,8 @@ class GameVision:
                         for zone in protected) for icon in icons
         ):
             icons = self.find_red_icons(frame, force_normal_mode=True, search_region=region)
-        arrows = [target for target in (_shifted(icon, offset_x, offset_y) for icon in icons)
+        arrows = [target for target in (shifted_candidate(icon, offset_x, offset_y)
+                                        for icon in icons)
                   if _WORLD_SEARCH_TOP <= target.center[1] < bottom
                   and 0 <= target.center[0] < frame.shape[1]]
         if affordable:
@@ -854,7 +882,7 @@ class GameVision:
     def boost_level(self, frame: np.ndarray) -> BoostLevel:
         config = self._config.strategy
         # Active multipliers are in the header; offers elsewhere cannot label running time.
-        region = BoundingBox(75, 25, 175, 48)
+        region = _BOOST_HEADER_REGION
         found = [level for name, level in zip(config.boost_templates,
                  (BoostLevel.X48, BoostLevel.X480), strict=True)
                  if self._find_one(frame, name, config.threshold, search_region=region).found]
@@ -906,7 +934,7 @@ class GameVision:
             return []
         # Fast mode scans a single template, so consensus is trivially satisfied; normal mode
         # requires several template variants to agree on the same spot.
-        min_matches = 1 if use_fast else min(self._config.red_icon.min_matches, len(loaded))
+        min_matches = 1 if use_fast else self._config.red_icon.min_matches
         return self._gather(
             frame,
             loaded,
@@ -918,22 +946,25 @@ class GameVision:
             search_region=search_region,
         )
 
-    def new_level_icon_seen(self, frame: np.ndarray) -> bool:
-        zone = self._config.red_icon_zones.new_level_zone
+    @staticmethod
+    def _footer_zone_region(frame: np.ndarray, zone: Zone) -> BoundingBox | None:
+        """A footer badge zone as an end-exclusive search region; None when the frame stops above
+        it."""
         if frame.shape[0] <= zone.y_min:
-            return False
-        region = BoundingBox(zone.x_min, zone.y_min, zone.x_max + 1,
-                             frame.shape[0] if zone.y_max is None else zone.y_max + 1)
-        return self.split_red_icons(self.find_red_icons(frame, search_region=region))[1]
+            return None
+        return BoundingBox(zone.x_min, zone.y_min, zone.x_max + 1,
+                           frame.shape[0] if zone.y_max is None else zone.y_max + 1)
+
+    def new_level_icon_seen(self, frame: np.ndarray) -> bool:
+        region = self._footer_zone_region(frame, self._config.red_icon_zones.new_level_zone)
+        return region is not None and self.split_red_icons(
+            self.find_red_icons(frame, search_region=region))[1]
 
     def stats_icon_seen(self, frame: np.ndarray) -> bool:
         """Read only the stats signal, keeping the matcher's full-frame coordinates."""
-        zone = self._config.red_icon_zones.upgrade_zone
-        if frame.shape[0] <= zone.y_min:
-            return False
-        region = BoundingBox(zone.x_min, zone.y_min, zone.x_max + 1,
-                             frame.shape[0] if zone.y_max is None else zone.y_max + 1)
-        return self.split_red_icons(self.find_red_icons(frame, search_region=region))[2]
+        region = self._footer_zone_region(frame, self._config.red_icon_zones.upgrade_zone)
+        return region is not None and self.split_red_icons(
+            self.find_red_icons(frame, search_region=region))[2]
 
     def find_boxes(self, frame: np.ndarray) -> list[MatchCandidate]:
         loaded = tuple(name for name in self._config.box.template_names if name in self._loaded)
@@ -945,7 +976,7 @@ class GameVision:
             self._config.thresholds.box,
             self._config.box.min_distance,
             self._config.box.hsv,
-            min(self._config.box.min_matches, len(loaded)),
+            self._config.box.min_matches,
             iou_threshold=self._config.box.nms_iou_threshold,
         )
 
@@ -970,7 +1001,7 @@ class GameVision:
             1,
             iou_threshold=config.nms_iou_threshold,
         )
-        return [_shifted(candidate, left, top) for candidate in found]
+        return [shifted_candidate(candidate, left, top) for candidate in found]
 
     def _red_block_area(self, frame: np.ndarray) -> tuple[int, int, int, int] | None:
         """Bounding area (left, top, right, bottom) around every solid red block the size of the X

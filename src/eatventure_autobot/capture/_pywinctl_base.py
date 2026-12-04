@@ -71,19 +71,11 @@ class PyWinCtlWindowCapture(ABC):
 
     @staticmethod
     def _is_alive(window: Any) -> bool:
-        try:
-            value = window.isAlive
-            return bool(value() if callable(value) else value)
-        except Exception:
-            return False
+        return _flag(window, "isAlive")
 
     @staticmethod
     def _is_active(window: Any) -> bool:
-        try:
-            value = window.isActive
-            return bool(value() if callable(value) else value)
-        except Exception:
-            return False
+        return _flag(window, "isActive")
 
     @staticmethod
     def _window_title(window: Any) -> str:
@@ -170,7 +162,13 @@ class PyWinCtlWindowCapture(ABC):
     def get_window_rect(self) -> WindowBounds:
         with self._lock:
             self.ensure_window()
-            return self._client_bounds(self._window)
+            bounds = self._client_bounds(self._window)
+            if (bounds.width, bounds.height) != (self._target_width, self._target_height):
+                raise CaptureError(
+                    f"Window client must be {self._target_width}x{self._target_height}; "
+                    f"got {bounds.width}x{bounds.height}"
+                )
+            return bounds
 
     def is_window_active(self) -> bool:
         with self._lock:

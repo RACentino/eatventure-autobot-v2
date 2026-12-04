@@ -1,4 +1,4 @@
-from enum import Enum, IntEnum, auto
+from enum import Enum, IntEnum, StrEnum, auto
 
 
 class PauseReason(Enum):
@@ -22,6 +22,14 @@ class DetourRole(IntEnum):
 
     FIRST = 0
     SECOND = 1
+
+
+class NewLevelRoute(StrEnum):
+    """How a New Level attempt was entered (diagnostics: the metrics line's nl_routes)."""
+
+    FOOTER = "footer"  # the footer badge: renovation confirmation
+    OPEN = "open"  # the new restaurant's own Open/Unlock sequence
+    OTHER = "other"  # an attempt that ended with neither recorded
 
 
 class StationPanel(Enum):

@@ -13,7 +13,7 @@ import numpy as np
 
 from eatventure_autobot.domain.config import BotConfig
 from eatventure_autobot.domain.protocols import Notifier
-from eatventure_autobot.domain.state import State
+from eatventure_autobot.domain.state import NewLevelRoute, State
 from eatventure_autobot.domain.types import Point, TemplateExplanation
 from eatventure_autobot.runtime.vision import GameVision
 from eatventure_autobot.state.context import FlowContext, LevelMark
@@ -23,6 +23,8 @@ logger = logging.getLogger("eatventure_autobot.runtime.bot")
 # A gap between two box scans longer than this spans a stop or a long New Level / hold stretch, not
 # the cadence crates are caught at; it is left out of the box_gap_ms tally.
 _BOX_GAP_MAX_SECONDS = 120.0
+# A hold within this much of click_hold_max_duration ran to the cap (one poll gap of slack).
+_HOLD_CAP_SLACK_SECONDS = 0.1
 
 
 def _top_close_position(positions: dict[Point, int]) -> str:
@@ -46,13 +48,13 @@ def _popup_summary(samples: Collection[int]) -> str:
     return f"{pick(0.5)}/{pick(0.95)}/{ordered[-1]}"
 
 
-def _nl_routes(attempts: dict[str, int], done: dict[str, int]) -> str:
+def _nl_routes(attempts: dict[NewLevelRoute, int], done: dict[NewLevelRoute, int]) -> str:
     """'footer:12/1,open:30/2': finished New Level sequences / completions per way in, or '-'."""
     ways = sorted(attempts.items())
     return ",".join(f"{route}:{count}/{done.get(route, 0)}" for route, count in ways) or "-"
 
 
-def _frame_thumbnail(frame: np.ndarray) -> np.ndarray:
+def frame_thumbnail(frame: np.ndarray) -> np.ndarray:
     """64x36 grayscale subsample, enough to tell a frozen or dimmed view from a live one.
     ponytail: nearest-pixel sampling, not an area average; it only has to distinguish an identical
     frame (delta 0) from an animated one, so no cv2 call and any frame size works. Subsampling
@@ -62,6 +64,15 @@ def _frame_thumbnail(frame: np.ndarray) -> np.ndarray:
     cols = np.linspace(0, frame.shape[1] - 1, 64).astype(int)
     sampled = frame[rows][:, cols]
     return np.asarray(sampled.mean(axis=2) if sampled.ndim == 3 else sampled.astype(np.float64))
+
+
+def _quadrant_brightness(thumb: np.ndarray) -> str:
+    """Mean brightness of a frame_thumbnail's four quadrants (TL TR BL BR): a dimmed screen reads
+    low in all four."""
+    rows, cols = thumb.shape[0] // 2, thumb.shape[1] // 2
+    return " ".join(
+        f"{thumb[r:r + rows, c:c + cols].mean():.0f}" for r in (0, rows) for c in (0, cols)
+    )
 
 
 def _format_near_misses(
@@ -228,14 +239,12 @@ class _TelemetryMixin:
                 f"{seen.template_name} conf={seen.confidence:.3f} at {seen.center} "
                 f"hsv={ratio}{zone}"
             )
-        thumb = _frame_thumbnail(frame)
+        thumb = frame_thumbnail(frame)
         previous, self._last_probe_thumb = self._last_probe_thumb, thumb
         # delta ~0 between alerts (minutes apart) = frozen stream or static overlay; the quadrant
         # means (TL TR BL BR) show a dimmed screen. Text only: no pixels leave the process.
         delta = "n/a" if previous is None else f"{np.abs(thumb - previous).mean():.2f}"
-        quads = " ".join(
-            f"{thumb[r:r + 18, c:c + 32].mean():.0f}" for r in (0, 18) for c in (0, 32)
-        )
+        quads = _quadrant_brightness(thumb)
         logger.warning(
             "Stall probe: %d box(es) passed detection on this scan. Frame delta vs last probe="
             "%s, quadrant brightness=[%s]. Best raw match per template "
@@ -259,13 +268,11 @@ class _TelemetryMixin:
             return
         try:
             context = self.context
-            thumb = _frame_thumbnail(frame)
+            thumb = frame_thumbnail(frame)
             start = self._streak_thumb
             streak = "n/a" if start is None else f"{np.abs(thumb - start).mean():.2f}"
             drag = "n/a" if self._scan_delta is None else f"{self._scan_delta:.2f}"
-            quads = " ".join(
-                f"{thumb[r:r + 18, c:c + 32].mean():.0f}" for r in (0, 18) for c in (0, 32)
-            )
+            quads = _quadrant_brightness(thumb)
             boxes = _format_near_misses(self._vision.box_near_misses(frame), self._is_clickable)
             icons = _format_near_misses(self._vision.red_icon_near_misses(frame))
             open_seen = self._vision.new_level_near_miss(frame)
@@ -314,7 +321,8 @@ class _TelemetryMixin:
     def _record_hold(self, seconds: float) -> None:
         self.context.hold_seconds_total += seconds
         # Within one poll gap of the cap = the clock ran out, not the popup vanishing.
-        if seconds >= self._config.upgrade_station.click_hold_max_duration - 0.1:
+        cap = self._config.upgrade_station.click_hold_max_duration
+        if seconds >= cap - _HOLD_CAP_SLACK_SECONDS:
             self.context.holds_capped += 1
 
     def _level_mark(self) -> LevelMark:

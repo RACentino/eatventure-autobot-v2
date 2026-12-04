@@ -49,6 +49,9 @@ from eatventure_autobot.state.context import (
     FlowContext,
 )
 
+# A restaurant counts once its start screen is seen this many times after the departure.
+RESTAURANT_CONFIRMATIONS = 2
+
 # --- FIND_RED_ICONS -----------------------------------------------------------------------
 
 
@@ -278,26 +281,8 @@ def decide_open_boxes(
 ) -> State:
     if obs.new_level_button_found:
         return State.TRANSITION_LEVEL
-    if obs.boxes_opened > 0:
-        context.work_done = True
-        context.cycle_counter = 0
-        context.boxes_opened_total += obs.boxes_opened
-        context.idle_scrolls = 0
-        # Deliberate deviation from v1 (which never scrolls while boxes keep opening): live logs
-        # showed a stuck "box" re-clicked for hours, work_done re-arming every pass, so SCROLL
-        # (and with it every off-screen upgrade) was starved and the same-state watchdog never
-        # fired because the state changes each tick. Zero-box passes do not reset the count, so an
-        # alternating stuck target can't dodge it.
-        # ponytail: interleave only. A UI-fixed stuck target still burns (K-1)/K of passes;
-        # upgrade path: ignore a position clicked K times in a row (positions are logged on trip).
-        context.box_only_passes += 1
-        if obs.after_scroll:
-            context.post_scroll_boxes += obs.boxes_opened
-        # The post-scroll pass never trips the guard: it must never answer SCROLL (see below).
-        if context.box_only_passes >= config.max_box_only_passes and not obs.after_scroll:
-            context.box_only_passes = 0
-            context.box_guard_trips += 1
-            return State.SCROLL
+    if obs.boxes_opened > 0 and _count_opened_boxes(context, config, obs):
+        return State.SCROLL
 
     if obs.after_scroll:
         # The scan right after a landed scroll is not an idle pass. Run through the ladder below it
@@ -306,7 +291,38 @@ def decide_open_boxes(
         # upgrade-found triggers for the next ordinary OPEN_BOXES pass.
         context.cycle_counter = 0
         return State.FIND_RED_ICONS
+    return _next_after_box_cycle(context, config, max_idle_pass_attempts)
 
+
+def _count_opened_boxes(
+    context: FlowContext, config: UpgradeStationConfig, obs: BoxCycleObservation
+) -> bool:
+    """Books a pass that opened boxes; True when the OPEN_BOXES dead-loop guard trips."""
+    context.work_done = True
+    context.cycle_counter = 0
+    context.boxes_opened_total += obs.boxes_opened
+    context.idle_scrolls = 0
+    # Deliberate deviation from v1 (which never scrolls while boxes keep opening): live logs
+    # showed a stuck "box" re-clicked for hours, work_done re-arming every pass, so SCROLL
+    # (and with it every off-screen upgrade) was starved and the same-state watchdog never
+    # fired because the state changes each tick. Zero-box passes do not reset the count, so an
+    # alternating stuck target can't dodge it.
+    # ponytail: interleave only. A UI-fixed stuck target still burns (K-1)/K of passes;
+    # upgrade path: ignore a position clicked K times in a row (positions are logged on trip).
+    context.box_only_passes += 1
+    if obs.after_scroll:
+        context.post_scroll_boxes += obs.boxes_opened
+    # The post-scroll pass never trips the guard: it must never answer SCROLL (see below).
+    if context.box_only_passes < config.max_box_only_passes or obs.after_scroll:
+        return False
+    context.box_only_passes = 0
+    context.box_guard_trips += 1
+    return True
+
+
+def _next_after_box_cycle(
+    context: FlowContext, config: UpgradeStationConfig, max_idle_pass_attempts: int
+) -> State:
     # Verified transcription of _next_state_after_box_cycle. Each branch's counter reset is
     # load-bearing: without them the triggering condition stays true and the bot re-enters the
     # same branch on every subsequent box cycle.
@@ -442,7 +458,7 @@ def confirm_restaurant(context: FlowContext, start_visible: bool) -> bool:
     context.transition_confirmations = (
         context.transition_confirmations + 1 if start_visible and context.transition_departed else 0
     )
-    if context.transition_confirmations < 2:
+    if context.transition_confirmations < RESTAURANT_CONFIRMATIONS:
         return False
     context.transition_pending = False
     context.total_levels_completed += 1
@@ -451,7 +467,7 @@ def confirm_restaurant(context: FlowContext, start_visible: bool) -> bool:
     context.invalidate_viewport()
     context.restart_route()
     context.strategy_seek = True
-    context.strategy_scrolls = context.strategy_stationary_count = 0
+    context.restart_camera_search()
     context.strategy_reanchored = False
     return True
 
@@ -531,7 +547,7 @@ def enter_last(context: FlowContext) -> None:
     """Seek the LAST station; the detour, if any, is over."""
     context.gameplay_phase = GameplayPhase.LAST
     context.strategy_seek = True
-    context.strategy_scrolls = context.strategy_stationary_count = 0
+    context.restart_camera_search()
     context.clear_detour()
 
 
@@ -551,7 +567,7 @@ def start_detour(context: FlowContext, now: float, timeout: float) -> bool:
     context.strategy_anchor = context.target_viewport = None
     context.red_icons = []
     context.strategy_seek = False
-    context.strategy_scrolls = context.strategy_stationary_count = 0
+    context.restart_camera_search()
     return True
 
 

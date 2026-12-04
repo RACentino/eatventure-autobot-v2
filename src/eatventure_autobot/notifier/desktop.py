@@ -11,4 +11,5 @@ def notify_desktop(title: str, body: str) -> None:
     if executable is None:
         return
     with contextlib.suppress(OSError, subprocess.SubprocessError):
-        subprocess.run([executable, "-u", "critical", title, body], timeout=3, check=False)
+        # "--": a reason that starts with "-" is message text, never a notify-send option.
+        subprocess.run([executable, "-u", "critical", "--", title, body], timeout=3, check=False)

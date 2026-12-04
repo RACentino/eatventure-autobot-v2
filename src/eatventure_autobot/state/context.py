@@ -7,7 +7,7 @@ via reset_run)."""
 from collections import deque
 from dataclasses import dataclass, field
 
-from eatventure_autobot.domain.state import DetourRole, GameplayPhase
+from eatventure_autobot.domain.state import DetourRole, GameplayPhase, NewLevelRoute
 from eatventure_autobot.domain.types import MatchCandidate, Point
 
 # Verified from both repos' red-icon priority bookkeeping: remember at most 24 productive rows,
@@ -41,7 +41,11 @@ class FlowContext:
     target_viewport: int | None = None
     strategy_seek: bool = True
     strategy_fresh_entry: int = 0  # remaining localization probes at a confirmed arrival
+    # strategy_scrolls: station gestures tried in this camera search, refused drags included (the
+    # viewport_limit budget). strategy_sweep_moves: the ones that landed, which is where the
+    # down/up sweep stands; a refused drag moves no camera, so it must not advance the sweep.
     strategy_scrolls: int = 0
+    strategy_sweep_moves: int = 0
     strategy_stationary_count: int = 0
     strategy_reanchored: bool = False
     strategy_unknown_panels: int = 0
@@ -132,9 +136,9 @@ class FlowContext:
     # ("footer") or the new restaurant's initial Open/Unlock sequence ("open").
     # nl_attempts / nl_done the finished sequences and the completions per route; nl_greyed_exits
     # the sequences cut short on a greyed button.
-    nl_route: str | None = None
-    nl_attempts: dict[str, int] = field(default_factory=dict)
-    nl_done: dict[str, int] = field(default_factory=dict)
+    nl_route: NewLevelRoute | None = None
+    nl_attempts: dict[NewLevelRoute, int] = field(default_factory=dict)
+    nl_done: dict[NewLevelRoute, int] = field(default_factory=dict)
     nl_greyed_exits: int = 0
     # Hold outcome tallies (diagnostics only): a hold that ran to click_hold_max_duration means cash
     # was not the limit; one cut short by the popup vanishing means it was. nl_unlock_miss counts
@@ -173,6 +177,10 @@ class FlowContext:
         ):
             return
         self.successful_red_icon_rows.append(y)
+
+    def restart_camera_search(self) -> None:
+        """A new bounded camera search: fresh gesture budget, sweep start and edge evidence."""
+        self.strategy_scrolls = self.strategy_sweep_moves = self.strategy_stationary_count = 0
 
     def restart_route(self) -> None:
         """A restaurant's station order starts over at FIRST, with a fresh first-station clock."""

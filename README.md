@@ -5,9 +5,7 @@ device mirrored through [scrcpy](https://github.com/Genymobile/scrcpy). It runs 
 machine over masked template matching with an HSV colour gate, and sends only guarded
 mouse input into a focused, exactly-sized target window.
 
-This rewrite merges the behaviour of two earlier versions. See [validation](VALIDATION.md)
-for the accepted results, verification evidence and remaining limitations.
-For future AI-assisted development, start with [the project handover](Handover.md).
+This rewrite merges the behaviour of two earlier versions.
 
 ## Requirements
 
@@ -28,6 +26,11 @@ pip install -e ".[linux]"   # PyWinCtl + python-xlib
 pip install -e ".[windows]" # mss
 ```
 
+For a standalone installation, omit `-e`. The wheel includes the detection templates. It stores
+logs and progress under `$XDG_STATE_HOME/eatventure-autobot/logs` on Linux (defaulting to
+`~/.local/state/eatventure-autobot/logs`) or `%LOCALAPPDATA%\eatventure-autobot\logs` on Windows.
+Editable installs use the checkout's `logs/` directory.
+
 ## Running
 
 The bot uses a 360×780 client area. On Linux, starting the bot adopts an existing scrcpy window
@@ -46,7 +49,7 @@ disconnect; whether Android reports the game in front is logged (`Android focus:
 and never pauses the bot.
 
 Start the bot with the commands below; it selects the device before adopting or launching scrcpy.
-See [candidate validation](VALIDATION.md) for the calibration and throughput gates. The default strategy
+The default strategy
 maxes the first station, then the last, then the intermediate stations in reverse order. Only a
 visible MAX observation advances a phase; missing or unaffordable buttons do not. Candidate runtime
 accounting is enabled by default.
@@ -152,21 +155,21 @@ zone. A station that opens no panel within `first_station_timeout_seconds` goes 
 pass. Other known screen-observation failures release input and retry through the same
 auto-resume path as window failures, after the desktop has been idle for
 60 seconds, retrying with delays capped at 15 minutes. Manual pause and phone disconnection latch
-a manual-resume requirement. Programming errors stay visible and never enter automatic retries.
+a manual-resume requirement. Unexpected exceptions are logged and retried on the same backoff.
+After three consecutive exceptions without a completed station hold, the bot waits for a manual
+restart.
 
 ## Development
 
 ```bash
-pytest                              # includes the live X11 window test when DISPLAY is set
-pytest --ignore=tests/test_capture_linux.py  # offline, without desktop interaction
+pytest                              # offline: no phone, window or desktop input needed
 ruff check src tests tools           # lint
 mypy                                # strict source type checking
 ```
 
-`tests/fixtures/red_icons/` holds real 360×780 scrcpy-resolution frames replayed through the actual
-detection pipeline against a verified baseline, so any change that moves a detection fails loudly.
-`tests/test_capture_linux.py` exercises the real X11 backend against a live window and skips itself
-where no display is available.
+`tests/fixtures/strategy/` holds real 360×780 scrcpy-resolution frames replayed through the actual
+detection pipeline, and `tests/fixtures/timing/` the stats-panel frames, so a change that moves a
+detection fails loudly. No test drives the real X11 capture backend or a live window.
 
 > **Note for external drives:** exFAT and similar filesystems do not support symlinks, so
 > `python -m venv` fails inside a checkout on one. Create the virtualenv elsewhere (for example

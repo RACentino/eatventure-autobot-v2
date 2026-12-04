@@ -2,6 +2,7 @@
 that used to live in a dataclass __post_init__ lives here instead, called explicitly by whoever
 constructs a config (see runtime/config_factory.py for the app's own construction path)."""
 
+import dataclasses
 from math import isfinite
 
 from eatventure_autobot.domain.config import (
@@ -15,7 +16,6 @@ from eatventure_autobot.domain.config import (
     LevelTransitionConfig,
     RedIconDetectionConfig,
     ResumeConfig,
-    ScrcpyRecoveryConfig,
     ScrollConfig,
     StatsUpgradeConfig,
     StrategyConfig,
@@ -32,24 +32,30 @@ def _fraction(name: str, value: float) -> None:
         raise ConfigError(f"{name} must be in (0, 1], got {value}")
 
 
-def _positive(name: str, value: float) -> None:
-    if not isfinite(value) or value < 0:
-        raise ConfigError(f"{name} must be finite and >= 0, got {value}")
+def _validate_numbers(config: BotConfig) -> None:
+    """Every int and float field of every section must be a real number, finite and >= 0 (no
+    calibration value is negative). It runs before the section checks, so a NaN, an infinity, a
+    bool or a string fails here with the field's name instead of hanging a deadline, raising inside
+    Event.wait() or reaching math.ceil() at run time."""
+    for section in dataclasses.fields(config):
+        values = getattr(config, section.name)
+        if not dataclasses.is_dataclass(values):
+            continue
+        for item in dataclasses.fields(values):
+            if item.type not in (int, float):
+                continue
+            value = getattr(values, item.name)
+            integral = item.type is int
+            allowed = (int,) if integral else (int, float)
+            if (isinstance(value, bool) or not isinstance(value, allowed)
+                    or not isfinite(value) or value < 0):
+                kind = "an integer" if integral else "a finite number"
+                raise ConfigError(f"{section.name}.{item.name} must be {kind} >= 0, got {value!r}")
 
 
 def validate_window(config: WindowConfig) -> None:
     if config.width <= 0 or config.height <= 0:
         raise ConfigError(f"WindowConfig size must be positive, got {config.width}x{config.height}")
-
-
-def validate_scrcpy_recovery(config: ScrcpyRecoveryConfig) -> None:
-    for name in (
-        "red_icon_delay",
-        "box_delay",
-        "upgrade_delay",
-        "action_settle_delay",
-    ):
-        _positive(name, getattr(config, name))
 
 
 def validate_thresholds(config: ThresholdConfig) -> None:
@@ -81,8 +87,6 @@ def validate_box_detection(config: BoxDetectionConfig) -> None:
         raise ConfigError(f"min_distance must be >= 1, got {config.min_distance}")
     if config.match_threads < 1:
         raise ConfigError(f"match_threads must be >= 1, got {config.match_threads}")
-    if config.max_clicks_per_pass < 0:
-        raise ConfigError(f"max_clicks_per_pass must be >= 0, got {config.max_clicks_per_pass}")
 
 
 def validate_upgrade_station(config: UpgradeStationConfig) -> None:
@@ -96,12 +100,6 @@ def validate_upgrade_station(config: UpgradeStationConfig) -> None:
     if config.candidate_min_distance < 1:
         raise ConfigError(
             f"candidate_min_distance must be >= 1, got {config.candidate_min_distance}"
-        )
-    _positive("verify_settle_delay", config.verify_settle_delay)
-    if config.disappear_position_tolerance_px < 0:
-        raise ConfigError(
-            "disappear_position_tolerance_px must be >= 0, got "
-            f"{config.disappear_position_tolerance_px}"
         )
     for name in (
         "search_attempts",
@@ -118,19 +116,6 @@ def validate_upgrade_station(config: UpgradeStationConfig) -> None:
 def validate_input_timing(config: InputTimingConfig) -> None:
     if config.retry_count < 1:
         raise ConfigError(f"retry_count must be >= 1, got {config.retry_count}")
-    if config.cursor_drift_tolerance_px < 0:
-        raise ConfigError(
-            f"cursor_drift_tolerance_px must be >= 0, got {config.cursor_drift_tolerance_px}"
-        )
-    for name in (
-        "click_delay",
-        "move_delay",
-        "mouse_down_duration",
-        "mouse_up_duration",
-        "retry_delay",
-        "hover_duration",
-    ):
-        _positive(name, getattr(config, name))
 
 
 def validate_flow_timing(config: FlowTimingConfig) -> None:
@@ -138,14 +123,6 @@ def validate_flow_timing(config: FlowTimingConfig) -> None:
         raise ConfigError(
             f"upgrades_before_stats must be >= 1, got {config.upgrades_before_stats}"
         )
-    if config.state_stall_timeout_seconds < 0:
-        raise ConfigError(
-            f"state_stall_timeout_seconds must be >= 0, got {config.state_stall_timeout_seconds}"
-        )
-    if config.state_delay < 0:
-        raise ConfigError(f"state_delay must be >= 0, got {config.state_delay}")
-    _positive("window_relocate_interval", config.window_relocate_interval)
-    _positive("metrics_log_interval", config.metrics_log_interval)
 
 
 def validate_capture_regions(config: CaptureRegionConfig) -> None:
@@ -156,15 +133,9 @@ def validate_capture_regions(config: CaptureRegionConfig) -> None:
 
 
 def validate_stats_upgrade(config: StatsUpgradeConfig) -> None:
-    _positive("click_duration", config.click_duration)
-    _positive("click_delay", config.click_delay)
-    _positive("mouse_down_duration", config.mouse_down_duration)
-    _positive("mouse_up_duration", config.mouse_up_duration)
-    _positive("panel_ready_timeout", config.panel_ready_timeout)
-    if config.early_stop and not (isfinite(config.early_stop_check_interval)
-                                  and config.early_stop_check_interval > 0):
+    if config.early_stop and config.early_stop_check_interval <= 0:
         raise ConfigError(
-            "stats_upgrade.early_stop_check_interval must be finite and > 0, got "
+            "stats_upgrade.early_stop_check_interval must be > 0, got "
             f"{config.early_stop_check_interval}"
         )
 
@@ -188,12 +159,6 @@ def validate_scroll(config: ScrollConfig) -> None:
         raise ConfigError(f"pixel_step must be > 0, got {config.pixel_step}")
     if config.max_cycles < 1:
         raise ConfigError(f"max_cycles must be >= 1, got {config.max_cycles}")
-    if config.stall_scrolls_before_alert < 0:
-        raise ConfigError(
-            f"stall_scrolls_before_alert must be >= 0, got {config.stall_scrolls_before_alert}"
-        )
-    if config.stall_probe_scrolls < 0:
-        raise ConfigError(f"stall_probe_scrolls must be >= 0, got {config.stall_probe_scrolls}")
 
 
 def validate_close_button(config: CloseButtonConfig, threshold: float) -> None:
@@ -204,10 +169,6 @@ def validate_close_button(config: CloseButtonConfig, threshold: float) -> None:
     _fraction("close_button block_min_fraction", config.block_min_fraction)
     if config.block_window < 3 or not config.block_ranges:
         raise ConfigError("close_button needs block_window >= 3 and some block_ranges")
-    if min(config.settle_delay, config.suppress_seconds, config.new_level_lock_seconds) < 0:
-        raise ConfigError(
-            "close_button settle_delay/suppress_seconds/new_level_lock_seconds must be >= 0"
-        )
     if config.max_consecutive_clicks < 1:
         raise ConfigError(
             f"close_button max_consecutive_clicks must be >= 1, got {config.max_consecutive_clicks}"
@@ -229,8 +190,6 @@ def validate_device(config: DeviceConfig) -> None:
 def validate_resume(config: ResumeConfig) -> None:
     if config.check_seconds <= 0:
         raise ConfigError(f"resume.check_seconds must be > 0, got {config.check_seconds}")
-    if config.idle_seconds < 0:
-        raise ConfigError(f"resume.idle_seconds must be >= 0, got {config.idle_seconds}")
 
 
 def validate_telegram(config: TelegramConfig) -> None:
@@ -244,24 +203,19 @@ def _validate_strategy(config: StrategyConfig) -> None:
     _fraction("strategy.panel_threshold", config.panel_threshold)
     _fraction("strategy.marker_threshold", config.marker_threshold)
     _fraction("strategy.max_threshold", config.max_threshold)
-    interval = config.target_observation_interval
-    if not isfinite(interval) or interval <= 0:
-        raise ConfigError("strategy.target_observation_interval must be finite and > 0")
+    if config.target_observation_interval <= 0:
+        raise ConfigError("strategy.target_observation_interval must be > 0")
     if not 0 < config.max_text_min_value < 255:
         raise ConfigError("strategy.max_text_min_value must be between 1 and 254")
     if config.viewport_limit < 1:
         raise ConfigError("strategy.viewport_limit must be positive")
-    timeout = config.first_station_timeout_seconds
-    if not isfinite(timeout) or timeout < 0:
-        raise ConfigError("strategy.first_station_timeout_seconds must be finite and >= 0")
     for name in ("first_detour_scrolls_down", "first_detour_scrolls_up"):
         if not 0 <= getattr(config, name) < config.viewport_limit:
             raise ConfigError(f"strategy.{name} must be >= 0 and below viewport_limit")
     if config.first_detour_visits < 1:
         raise ConfigError("strategy.first_detour_visits must be >= 1")
-    fallback = config.first_detour_fallback_seconds
-    if not isfinite(fallback) or fallback <= 0:
-        raise ConfigError("strategy.first_detour_fallback_seconds must be finite and > 0")
+    if config.first_detour_fallback_seconds <= 0:
+        raise ConfigError("strategy.first_detour_fallback_seconds must be > 0")
     if config.enabled and not config.calibrated:
         raise ConfigError("Strategy requires supervised MAX/non-MAX fixture calibration")
 
@@ -270,8 +224,8 @@ def validate_bot_config(config: BotConfig) -> None:
     """Validates every section of config, then the cross-section checks a single section's own
     validator can't make: a config typo here wouldn't fail loudly at startup, it would just look
     like erratic bot behavior later."""
+    _validate_numbers(config)
     validate_window(config.window)
-    validate_scrcpy_recovery(config.scrcpy_recovery)
     validate_thresholds(config.thresholds)
     validate_red_icon_detection(config.red_icon)
     validate_box_detection(config.box)

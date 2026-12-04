@@ -21,6 +21,52 @@ from eatventure_autobot.domain.state import BoostLevel
 
 logger = logging.getLogger(__name__)
 CATEGORIES = ("active", "recovery", "manual", "disconnected", "error")
+# `git rev-parse` only reads local refs; a hung git (locked or network-mounted repo) must not
+# stall startup.
+_GIT_TIMEOUT_SECONDS = 5.0
+# Unchanged checkpoints are written at most this often (a crash loses at most this much time).
+_SAVE_INTERVAL_SECONDS = 5.0
+
+
+def _finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("non-finite number")
+    return value
+
+
+def _seconds(value: object) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and 0 <= value <= sys.float_info.max)
+
+
+def _count(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _valid_record(record: Any) -> bool:
+    if not isinstance(record, dict) or not isinstance(record.get("loadout"), str):
+        return False
+    seconds, days, boosts = (record.get(key) for key in ("seconds", "days", "boosts"))
+    durations = record.get("complete_city_active_s")
+    samples = record.get("complete_city_samples", [])
+    return (
+        _count(record.get("completions")) and _count(record.get("city_boundaries"))
+        and isinstance(seconds, dict) and all(_seconds(seconds.get(k)) for k in CATEGORIES)
+        and isinstance(days, dict) and all(_count(count) for count in days.values())
+        and isinstance(boosts, dict) and all(
+            isinstance(bucket, dict) and _count(bucket.get("completions"))
+            and _seconds(bucket.get("active")) and _seconds(bucket.get("recovery"))
+            for bucket in boosts.values()
+        )
+        and isinstance(durations, list) and all(_seconds(duration) for duration in durations)
+        and isinstance(samples, list) and all(
+            isinstance(sample, dict) and _seconds(sample.get("active_s"))
+            and isinstance(sample.get("boost_active_s"), dict)
+            and all(_seconds(value) for value in sample["boost_active_s"].values())
+            for sample in samples
+        )
+    )
 
 
 def candidate_identity(config: BotConfig, fingerprint: str) -> tuple[str, str]:
@@ -34,16 +80,21 @@ def candidate_identity(config: BotConfig, fingerprint: str) -> tuple[str, str]:
         except importlib.metadata.PackageNotFoundError:
             installed = "missing"
         digest.update(f"{distribution}=={installed}\n".encode())
-    for path in sorted([*root.glob("src/**/*.py"), *config.paths.assets_dir.glob("*.png"),
+    installed_package = root == Path(__file__).resolve().parents[1]
+    sources = root.rglob("*.py") if installed_package else root.glob("src/**/*.py")
+    for path in sorted([*sources, *config.paths.assets_dir.glob("*.png"),
                         root / "pyproject.toml"]):
         if path.is_file():
             digest.update(os.path.relpath(path, root).encode())
             digest.update(path.read_bytes())
+    if installed_package:
+        return digest.hexdigest()[:20], importlib.metadata.version("eatventure-autobot")
     try:
         result = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
-                                capture_output=True, text=True, check=False)
+                                capture_output=True, text=True, check=False,
+                                timeout=_GIT_TIMEOUT_SECONDS)
         revision = result.stdout.strip() if result.returncode == 0 else "unversioned"
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         revision = "unversioned"
     return digest.hexdigest()[:20], revision
 
@@ -80,7 +131,12 @@ class ProgressLedger:
         self.data: dict[str, Any] = {"version": 1, "candidates": {}}
         try:
             if path.exists():
-                self.data = json.loads(path.read_text())
+                try:
+                    self.data = json.loads(
+                        path.read_text(), parse_float=_finite_float, parse_constant=_finite_float,
+                    )
+                except ValueError as exc:
+                    raise ValueError(f"Invalid progress summary: {path} ({exc})") from exc
                 self._validate_summary()
         except Exception:
             self._lock_file.close()
@@ -96,15 +152,14 @@ class ProgressLedger:
         self.record["pending_transition"] = False  # never infer an unseen process-gap transition
 
     def _validate_summary(self) -> None:
-        if self.data.get("version") != 1 or not isinstance(self.data.get("candidates"), dict):
+        """The file is our own, but a hand edit or another build can leave a record without a
+        field: that must stop start-up with this file's name, not a bare KeyError."""
+        if (not isinstance(self.data, dict) or type(self.data.get("version")) is not int
+                or self.data["version"] != 1 or not isinstance(self.data.get("candidates"), dict)):
             raise ValueError(f"Invalid progress summary: {self.path}")
-        for record in self.data["candidates"].values():
-            for category in CATEGORIES:
-                value = record["seconds"][category]
-                if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-                    raise ValueError(f"Invalid {category} runtime in {self.path}")
-            if not isinstance(record["completions"], int) or record["completions"] < 0:
-                raise ValueError(f"Invalid completion count in {self.path}")
+        for identity, record in self.data["candidates"].items():
+            if not _valid_record(record):
+                raise ValueError(f"Invalid progress summary: {self.path} (record {identity!r})")
 
     def checkpoint(self, category: str | None = None, boost: BoostLevel | None = None) -> None:
         if category is not None and category not in CATEGORIES:
@@ -130,7 +185,7 @@ class ProgressLedger:
                 self.record["last_city_boost_active_s"] = None
             logger.info("Runtime category=%s candidate=%s boost=%s loadout=%s",
                         self.category, self.identity, self.boost.value, self.record["loadout"])
-        if changed or now - self._saved_at >= 5:
+        if changed or now - self._saved_at >= _SAVE_INTERVAL_SECONDS:
             self.save()
 
     def transition_attempt(self) -> None:

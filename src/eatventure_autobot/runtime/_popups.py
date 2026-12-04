@@ -18,6 +18,8 @@ from eatventure_autobot.runtime.vision import GameVision
 from eatventure_autobot.state.context import FlowContext
 
 logger = logging.getLogger("eatventure_autobot.runtime.bot")
+# Two X detections this close (px, per axis) are the same button tapped again.
+_CLOSE_SAME_SPOT_PX = 3
 
 
 class _PopupMixin:
@@ -72,7 +74,8 @@ class _PopupMixin:
         target = found[0]
         x, y = target.center
         last = self._close_last_pos
-        same_spot = last is not None and abs(last[0] - x) <= 3 and abs(last[1] - y) <= 3
+        same_spot = (last is not None and abs(last[0] - x) <= _CLOSE_SAME_SPOT_PX
+                     and abs(last[1] - y) <= _CLOSE_SAME_SPOT_PX)
         if same_spot and self._close_streak >= config.max_consecutive_clicks:
             self.context.close_suppressed += 1
             self._close_last_pos, self._close_streak = None, 0

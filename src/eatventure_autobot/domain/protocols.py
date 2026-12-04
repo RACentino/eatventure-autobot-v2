@@ -56,9 +56,7 @@ class InputController(Protocol):
         check_forbidden: bool = True,
     ) -> bool: ...
 
-    def precise_click(
-        self, x: int, y: int, relative: bool = True, delay: float | None = None
-    ) -> bool: ...
+    def precise_click(self, x: int, y: int, relative: bool = True) -> bool: ...
 
     def spam_click_at(
         self,

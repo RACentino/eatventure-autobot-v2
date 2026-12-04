@@ -262,6 +262,10 @@ class OpenCvTemplateMatcher:
             ThreadPoolExecutor(threads, thread_name_prefix="match") if threads > 1 else None
         )
 
+    def close(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown()
+
     def load_template(self, template_path: Path) -> tuple[int, int]:
         raw = cv2.imread(str(template_path), cv2.IMREAD_UNCHANGED)
         if raw is None:

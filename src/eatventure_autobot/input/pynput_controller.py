@@ -93,9 +93,9 @@ class PynputInputController:
             return True
 
     def _resolve_screen_position(
-        self, x: int, y: int, relative: bool = True, check_forbidden: bool = True
+        self, x: int, y: int, bounds: WindowBounds, relative: bool = True,
+        check_forbidden: bool = True,
     ) -> Point | None:
-        bounds = self._window_bounds()
         rel_x, rel_y = (x, y) if relative else (x - bounds.left, y - bounds.top)
         if not (0 <= rel_x < bounds.width and 0 <= rel_y < bounds.height):
             logger.warning("Rejected input outside target window: (%s, %s)", rel_x, rel_y)
@@ -104,28 +104,31 @@ class PynputInputController:
             return None
         return bounds.left + rel_x, bounds.top + rel_y
 
-    def _input_allowed(self) -> bool:
+    def _input_allowed(self, bounds: WindowBounds) -> bool:
         if self._stop_event is not None and self._stop_event.is_set():
             return False
-        if self.is_target_foreground():
-            return True
-        logger.warning("Rejected input because the target window is not foreground")
-        return False
+        if not self.is_target_foreground():
+            logger.warning("Rejected input because the target window is not foreground")
+            return False
+        # A focused window can still move between observing a target and pressing the button.
+        return self._window_bounds() == bounds
 
     def get_cursor_position(self) -> Point:
         with self._lock:
             x, y = self._device.position
             return int(x), int(y)
 
-    def _set_cursor_pos(self, x: int, y: int, check_forbidden: bool = True) -> bool:
+    def _set_cursor_pos(
+        self, x: int, y: int, bounds: WindowBounds, check_forbidden: bool = True
+    ) -> bool:
         resolved = self._resolve_screen_position(
-            x, y, relative=False, check_forbidden=check_forbidden
+            x, y, bounds, relative=False, check_forbidden=check_forbidden
         )
         if resolved is None:
             return False
         retry_count = max(1, self._timing.retry_count)
         for attempt in range(retry_count):
-            if not self._input_allowed():
+            if not self._input_allowed(bounds):
                 return False
             try:
                 self._device.position = (x, y)
@@ -160,15 +163,24 @@ class PynputInputController:
         if self._left_pressed and not self.release_left_button():
             raise InputError("Cannot move cursor after a failed left-button release")
 
-    def _cursor_on_target(self, x: int, y: int) -> bool:
+    def _cursor_on_target(
+        self, x: int, y: int, bounds: WindowBounds, check_forbidden: bool = True
+    ) -> bool:
         tolerance = self._timing.cursor_drift_tolerance_px
         current = self.get_cursor_position()
-        return abs(current[0] - x) <= tolerance and abs(current[1] - y) <= tolerance
-
-    def _left_down_at(self, x: int, y: int, duration: float | None) -> bool:
-        if not self._input_allowed():
+        if abs(current[0] - x) > tolerance or abs(current[1] - y) > tolerance:
             return False
-        if not self._cursor_on_target(x, y):
+        return self._resolve_screen_position(
+            *current, bounds, relative=False, check_forbidden=check_forbidden
+        ) is not None
+
+    def _left_down_at(
+        self, x: int, y: int, bounds: WindowBounds, duration: float | None,
+        check_forbidden: bool = True,
+    ) -> bool:
+        if not self._input_allowed(bounds):
+            return False
+        if not self._cursor_on_target(x, y, bounds, check_forbidden):
             logger.warning("Cursor moved before mouse press at (%s, %s)", x, y)
             return False
         self._left_pressed = True  # A backend error can occur after sending the press.
@@ -193,20 +205,22 @@ class PynputInputController:
         return wait_time <= 0 or self._wait(wait_time)
 
     def _left_click_at(
-        self, x: int, y: int, down_duration: float | None = None, up_duration: float | None = None
+        self, x: int, y: int, bounds: WindowBounds, down_duration: float | None = None,
+        up_duration: float | None = None, *, check_forbidden: bool = True,
     ) -> bool:
-        if not self._left_down_at(x, y, down_duration):
+        if not self._left_down_at(x, y, bounds, down_duration, check_forbidden):
             return False
         released = False
         try:
-            if not self._cursor_on_target(x, y):
+            if (not self._input_allowed(bounds)
+                    or not self._cursor_on_target(x, y, bounds, check_forbidden)):
                 logger.warning("Cursor moved during click at (%s, %s)", x, y)
                 return False
             released = self._left_up_at(x, y, up_duration)
             return released
         finally:
             if not released:
-                self._best_effort_left_up()
+                self.release_left_button()
 
     def _hover_before_click(self) -> bool:
         if not self._timing.hover_enabled:
@@ -223,35 +237,36 @@ class PynputInputController:
     ) -> bool:
         with self._lock:
             self._release_before_pointer_move()
-            position = self._resolve_screen_position(x, y, relative, check_forbidden)
-            if position is None or not self._set_cursor_pos(*position, check_forbidden):
+            bounds = self._window_bounds()
+            position = self._resolve_screen_position(x, y, bounds, relative, check_forbidden)
+            if position is None or not self._set_cursor_pos(*position, bounds, check_forbidden):
                 return False
             if not self._wait(self._timing.move_delay) or not self._hover_before_click():
                 return False
-            if not self._left_click_at(*position):
+            if not self._left_click_at(*position, bounds, check_forbidden=check_forbidden):
                 return False
             return self._wait(self._timing.click_delay if delay is None else delay)
 
-    def precise_click(
-        self, x: int, y: int, relative: bool = True, delay: float | None = None
-    ) -> bool:
+    def precise_click(self, x: int, y: int, relative: bool = True) -> bool:
         with self._lock:
             self._release_before_pointer_move()
-            position = self._resolve_screen_position(x, y, relative)
-            if position is None or not self._set_cursor_pos(*position):
+            bounds = self._window_bounds()
+            position = self._resolve_screen_position(x, y, bounds, relative)
+            if position is None or not self._set_cursor_pos(*position, bounds):
                 return False
             if not self._wait(self._timing.move_delay) or not self._hover_before_click():
                 return False
-            if not self._left_down_at(*position, None):
+            if not self._left_down_at(*position, bounds, None):
                 return False
             released = False
             try:
-                if self._set_cursor_pos(*position):
+                if (self._cursor_on_target(*position, bounds)
+                        and self._set_cursor_pos(*position, bounds)):
                     released = self._left_up_at(*position, None)
                 return released
             finally:
                 if not released:
-                    self._best_effort_left_up()
+                    self.release_left_button()
 
     def spam_click_at(
         self,
@@ -270,8 +285,9 @@ class PynputInputController:
         ends the burst there, without waiting out the rest of `duration`."""
         with self._lock:
             self._release_before_pointer_move()
-            position = self._resolve_screen_position(x, y, relative, check_forbidden)
-            if position is None or not self._set_cursor_pos(*position, check_forbidden):
+            bounds = self._window_bounds()
+            position = self._resolve_screen_position(x, y, bounds, relative, check_forbidden)
+            if position is None or not self._set_cursor_pos(*position, bounds, check_forbidden):
                 return False
             if not self._wait(self._timing.move_delay):
                 return False
@@ -281,7 +297,9 @@ class PynputInputController:
             click_count = 0
             stopped = False
             while (remaining := end_time - time.monotonic()) > 0 and remaining >= tap_duration:
-                if not self._left_click_at(*position, down_duration, up_duration):
+                if not self._left_click_at(
+                    *position, bounds, down_duration, up_duration, check_forbidden=check_forbidden
+                ):
                     return False
                 click_count += 1
                 if stop_when is not None and stop_when():
@@ -312,10 +330,13 @@ class PynputInputController:
         upgrade-station hold behavior verified in both source repos' HOLD_UPGRADE_STATION."""
         with self._lock:
             self._release_before_pointer_move()
-            position = self._resolve_screen_position(x, y, relative)
-            if position is None or not self._set_cursor_pos(*position):
+            bounds = self._window_bounds()
+            position = self._resolve_screen_position(x, y, bounds, relative)
+            if position is None or not self._set_cursor_pos(*position, bounds):
                 return False
-            if not self._wait(self._timing.move_delay) or not self._left_down_at(*position, 0.0):
+            if not self._wait(self._timing.move_delay) or not self._left_down_at(
+                *position, bounds, 0
+            ):
                 return False
             released = False
             try:
@@ -324,18 +345,18 @@ class PynputInputController:
                 while time.monotonic() < deadline:
                     if not self._wait(min(interval, max(0.0, deadline - time.monotonic()))):
                         return False
-                    if not self._cursor_on_target(*position):
+                    if not self._cursor_on_target(*position, bounds):
                         logger.warning("Cursor moved during hold at %s; releasing", position)
                         return False
-                    if not self.is_target_foreground():
+                    if not self._input_allowed(bounds):
                         return False
-                    if interrupt_check():
+                    if time.monotonic() >= deadline or interrupt_check():
                         break
                 released = self._left_up_at(*position, None)
                 return released
             finally:
                 if not released:
-                    self._best_effort_left_up()
+                    self.release_left_button()
 
     def drag(
         self,
@@ -349,29 +370,39 @@ class PynputInputController:
     ) -> bool:
         with self._lock:
             self._release_before_pointer_move()
-            start = self._resolve_screen_position(from_x, from_y, relative)
-            end = self._resolve_screen_position(to_x, to_y, relative)
-            if start is None or end is None or not self._set_cursor_pos(*start):
+            if steps < 1:
                 return False
-            if not self._wait(self._timing.move_delay) or not self._left_down_at(*start, None):
+            bounds = self._window_bounds()
+            start = self._resolve_screen_position(from_x, from_y, bounds, relative)
+            end = self._resolve_screen_position(to_x, to_y, bounds, relative)
+            if start is None or end is None or not self._set_cursor_pos(*start, bounds):
+                return False
+            if not self._wait(self._timing.move_delay) or not self._left_down_at(
+                *start, bounds, None
+            ):
                 return False
             released = False
             try:
                 total_duration = _clamped_duration(duration, self._timing.click_delay)
                 started = time.monotonic()
+                previous = start
                 for step in range(1, steps + 1):
                     ratio = step / steps
                     point = (
                         round(start[0] + (end[0] - start[0]) * ratio),
                         round(start[1] + (end[1] - start[1]) * ratio),
                     )
-                    if not self._set_cursor_pos(*point):
+                    if (not self._cursor_on_target(*previous, bounds)
+                            or not self._set_cursor_pos(*point, bounds)):
                         return False
+                    previous = point
                     deadline = started + total_duration * ratio
                     if not self._wait(max(0.0, deadline - time.monotonic())):
                         return False
+                if not self._input_allowed(bounds) or not self._cursor_on_target(*end, bounds):
+                    return False
                 released = self._left_up_at(*end, None)
                 return released and self._wait(self._timing.click_delay)
             finally:
                 if not released:
-                    self._best_effort_left_up()
+                    self.release_left_button()

@@ -57,7 +57,9 @@ class TelegramNotifier:
         self._chat_id = config.chat_id
         self._close_timeout = config.close_timeout
         self._url = f"https://api.telegram.org/bot{config.bot_token}/sendMessage"
-        self._queue: queue.Queue[str | None] = queue.Queue(maxsize=config.queue_maxsize)
+        self._queue: queue.Queue[str | None] = queue.Queue()
+        self._queue_limit = config.queue_maxsize
+        self._admission = threading.Lock()
         self._session: _HttpSession | None = None
         self._thread: threading.Thread | None = None
         if self.enabled:
@@ -69,18 +71,27 @@ class TelegramNotifier:
             self._thread = threading.Thread(
                 target=self._worker, name="telegram_notifier", daemon=True
             )
-            self._thread.start()
+            try:
+                self._thread.start()
+            except RuntimeError:
+                session.close()
+                raise
         logger.info("Telegram notifier %s", "enabled" if self.enabled else "disabled")
 
     def _worker(self) -> None:
-        while (message := self._queue.get()) is not None:
-            try:
-                self._send(message)
-            except Exception:
-                logger.exception("Unexpected Telegram worker error")
-            finally:
-                self._queue.task_done()
-        self._queue.task_done()
+        try:
+            while (message := self._queue.get()) is not None:
+                try:
+                    self._send(message)
+                except Exception:
+                    logger.exception("Unexpected Telegram worker error")
+                finally:
+                    self._queue.task_done()
+            self._queue.task_done()
+        finally:
+            if self._session is not None:
+                self._session.close()
+                self._session = None
 
     def _send(self, message: str) -> None:
         if self._session is None:
@@ -98,17 +109,15 @@ class TelegramNotifier:
             logger.error("Telegram request failed: %s", type(exc).__name__)
 
     def send_message(self, message: str) -> bool:
-        if not self.enabled:
-            return False
         text = str(message).strip()
-        if not text:
-            return False
-        try:
+        with self._admission:
+            if not self.enabled or not text:
+                return False
+            if self._queue_limit > 0 and self._queue.qsize() >= self._queue_limit:
+                logger.warning("Telegram queue is full; dropping notification")
+                return False
             self._queue.put_nowait(text[:_MAX_MESSAGE_LENGTH])
             return True
-        except queue.Full:
-            logger.warning("Telegram queue is full; dropping notification")
-            return False
 
     def notify_bot_started(self) -> None:
         self.send_message("Bot Started")
@@ -129,19 +138,12 @@ class TelegramNotifier:
         """Stops accepting new messages and lets the worker drain what's already queued
         (including a message sent moments before close(), e.g. notify_bot_stopped()) before
         exiting, bounded by close_timeout — it does not discard pending messages outright."""
-        if not self.enabled:
-            return
-        self.enabled = False
-        try:
-            self._queue.put(None, timeout=self._close_timeout)
-        except queue.Full:
-            logger.warning("Telegram queue never drained enough to accept the stop sentinel")
-            return
+        with self._admission:
+            if not self.enabled:
+                return
+            self.enabled = False
+            self._queue.put_nowait(None)
         if self._thread is not None:
             self._thread.join(timeout=self._close_timeout)
             if self._thread.is_alive():
                 logger.warning("Telegram notifier did not stop before timeout")
-                return
-        if self._session is not None:
-            self._session.close()
-            self._session = None

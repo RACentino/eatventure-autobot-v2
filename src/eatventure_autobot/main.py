@@ -56,34 +56,36 @@ def build_bot(config: BotConfig) -> EatventureBot:
     capture = create_screen_capture(
         config.window.title, config.window.width, config.window.height, stop_event
     )
-    vision = GameVision(capture, create_template_matcher(config.box.match_threads), config)
-    failed = vision.load_templates()
-    if failed:
-        logger.warning("Templates that failed to load: %s", ", ".join(failed))
-
-    zones = config.forbidden_zones
-    static_zones = (*zones.numbered_zones, zones.click_zone)
-    input_controller = create_input_controller(
-        capture, config.input_timing, static_zones, stop_event
-    )
-    link = DeviceLink(config.device)
-    fingerprint = _config_fingerprint(config)
-    identity, revision = candidate_identity(config, fingerprint)
-    progress = ProgressLedger(
-        config.paths.logs_dir / "progress.json", identity, revision=revision,
-        config=fingerprint, loadout=config.measurement.loadout,
-        candidate=config.measurement.candidate,
-    )
-    return EatventureBot(
-        config,
-        vision,
-        input_controller,
-        create_notifier(config.telegram),
-        stop_event,
-        device_link=link,
-        desktop_notifier=notify_desktop,
-        progress=progress,
-    )
+    try:
+        vision = GameVision(capture, create_template_matcher(config.box.match_threads), config)
+    except BaseException:
+        capture.close()
+        raise
+    with ExitStack() as rollback:
+        rollback.callback(vision.close)
+        failed = vision.load_templates()
+        if failed:
+            logger.warning("Templates that failed to load: %s", ", ".join(failed))
+        zones = config.forbidden_zones
+        input_controller = create_input_controller(
+            capture, config.input_timing, (*zones.numbered_zones, zones.click_zone), stop_event
+        )
+        link = DeviceLink(config.device)
+        rollback.callback(link.close)
+        fingerprint = _config_fingerprint(config)
+        identity, revision = candidate_identity(config, fingerprint)
+        progress = ProgressLedger(
+            config.paths.logs_dir / "progress.json", identity, revision=revision,
+            config=fingerprint, loadout=config.measurement.loadout,
+            candidate=config.measurement.candidate,
+        )
+        rollback.callback(progress.close)
+        notifier = create_notifier(config.telegram)
+        rollback.callback(notifier.close)
+        bot = EatventureBot(config, vision, input_controller, notifier, stop_event,
+                            device_link=link, desktop_notifier=notify_desktop, progress=progress)
+        rollback.pop_all()
+        return bot
 
 
 # --- hotkeys ------------------------------------------------------------------------------
@@ -331,7 +333,7 @@ def _run_application(config: BotConfig) -> None:
 
 
 def main() -> int:
-    config = build_default_config(Path(__file__).resolve().parent.parent.parent)
+    config = build_default_config()
     print(
         f"Eatventure Autobot — target: {config.window.title} "
         f"({config.window.width}x{config.window.height})"

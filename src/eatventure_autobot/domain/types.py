@@ -51,6 +51,22 @@ class BoundingBox:
         if self.x_min > self.x_max or self.y_min > self.y_max:
             raise ValueError(f"Invalid bounding box: {self}")
 
+    @classmethod
+    def around(cls, point: Point, radius: int) -> "BoundingBox":
+        """The square reaching `radius` px from `point` on every side, end-exclusive."""
+        x, y = point
+        return cls(x - radius, y - radius, x + radius + 1, y + radius + 1)
+
+    def expanded(self, margin: int) -> "BoundingBox":
+        return BoundingBox(
+            self.x_min - margin, self.y_min - margin, self.x_max + margin, self.y_max + margin
+        )
+
+    def covers(self, point: Point) -> bool:
+        """Inclusive on all four edges, as a touch area is."""
+        x, y = point
+        return self.x_min <= x <= self.x_max and self.y_min <= y <= self.y_max
+
     def area(self) -> int:
         return (self.x_max - self.x_min) * (self.y_max - self.y_min)
 

@@ -40,6 +40,10 @@ class StallWatchdog:
     last_reset_reason: str = field(default="", init=False, repr=False)
 
     def tick(self, current_state: State) -> WatchdogVerdict:
+        # 0 turns the watchdog off, as the config validation's retry-budget check already assumes;
+        # without this it would reset on every second step spent in one state.
+        if self.config.state_stall_timeout_seconds <= 0:
+            return WatchdogVerdict.OK
         now = self.clock()
         if current_state != self._last_state:
             self._last_state = current_state

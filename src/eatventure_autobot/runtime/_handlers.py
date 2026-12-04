@@ -13,11 +13,17 @@ import numpy as np
 from eatventure_autobot.domain.config import BotConfig
 from eatventure_autobot.domain.errors import ObservationError
 from eatventure_autobot.domain.protocols import InputController
-from eatventure_autobot.domain.state import DetourRole, GameplayPhase, State, StationPanel
+from eatventure_autobot.domain.state import (
+    DetourRole,
+    GameplayPhase,
+    NewLevelRoute,
+    State,
+    StationPanel,
+)
 from eatventure_autobot.domain.types import BoundingBox, MatchCandidate, Point, TemplateExplanation
-from eatventure_autobot.runtime._telemetry import _frame_thumbnail
+from eatventure_autobot.runtime._telemetry import frame_thumbnail
 from eatventure_autobot.runtime.progress import ProgressLedger
-from eatventure_autobot.runtime.vision import GameVision, _shifted
+from eatventure_autobot.runtime.vision import GameVision, shifted_candidate
 from eatventure_autobot.state import transitions as flow
 from eatventure_autobot.state.context import FlowContext, LevelMark
 
@@ -33,6 +39,14 @@ _VIEWPORT_MAX_PANEL_DISMISSALS = 2
 _VIEWPORT_FRESH_ENTRY_PROBES = 3
 _VIEWPORT_SAME_PANEL_IOU = 0.5
 _MIN_STATION_TARGET_Y = 300
+# SEARCH_UPGRADE_STATION relaxes its threshold after this many attempts at the base one.
+_STRICT_SEARCH_ATTEMPTS = 2
+# The stats burst ends after this many not-affordable reads in a row (one odd frame never does).
+_STATS_EARLY_STOP_MISSES = 2
+# A re-detected box is the same crate when it overlaps the first detection by more than this.
+_BOX_REFRESH_MIN_IOU = 0.2
+# Still gestures toward an edge that prove the camera is at it.
+_EDGE_STILL_CHECKS = 2
 # _strategy_scroll directions: camera down the route (cursor drag up) and back up.
 _CAMERA_DOWN = 1
 _CAMERA_UP = -1
@@ -53,6 +67,10 @@ class _StationSearchReset(ObservationError):
     """A station panel stayed UNKNOWN, or camera localization failed:
     _run_state_handler resets the search without stopping. If it ever escapes that handler, step()
     treats it as the plain ObservationError it subclasses."""
+
+
+class _HoldDeviceUnavailable(ObservationError):
+    """Abort the physical hold before confirming the device connection."""
 
 
 class _HandlersMixin:
@@ -116,6 +134,8 @@ class _HandlersMixin:
             ...
 
         def _device_available(self, *, force: bool = False) -> bool: ...
+
+        def _device_gone_during_hold(self) -> bool: ...
 
     def _capture_first_asset_frame(self, max_y: int) -> np.ndarray:
         """Reuse the popup scan only on a handler's first read before input or a wait."""
@@ -233,7 +253,7 @@ class _HandlersMixin:
         station = self._config.upgrade_station
         attempt = self.context.state_attempt
         threshold = self._config.thresholds.upgrade_station
-        if attempt > 2:
+        if attempt > _STRICT_SEARCH_ATTEMPTS:
             threshold -= station.threshold_relaxation
         frame = self._capture_first_asset_frame(
             self._config.capture_regions.upgrade_station_search_y
@@ -283,17 +303,18 @@ class _HandlersMixin:
             min(station.hold_check_interval_max, station.verify_search_interval),
         )
         hold_started = time.monotonic()
-        held = self._input.hold_at(
-            target[0],
-            target[1],
-            station.click_hold_max_duration,
-            check_interval,
-            self._make_disappearance_check(
-                relaxed_threshold,
-                target,
-                station.disappear_confirmation_count,
-            ),
+        check = self._make_disappearance_check(
+            relaxed_threshold, target, station.disappear_confirmation_count
         )
+        try:
+            held = self._input.hold_at(
+                *target, station.click_hold_max_duration, check_interval, check
+            )
+        except _HoldDeviceUnavailable:
+            # hold_at has released the button. A transient disconnect still invalidates this target.
+            if not self._stop_requested.is_set() and self._device_available(force=True):
+                return State.SEARCH_UPGRADE_STATION
+            return State.FIND_RED_ICONS
         panel_region = None
         if held:
             self._record_hold(time.monotonic() - hold_started)
@@ -401,10 +422,7 @@ class _HandlersMixin:
         assuming the real popup is confined to any particular screen region."""
         station = self._config.upgrade_station
         tolerance = station.disappear_position_tolerance_px
-        region = BoundingBox(
-            position[0] - tolerance, position[1] - tolerance,
-            position[0] + tolerance + 1, position[1] + tolerance + 1,
-        )
+        region = BoundingBox.around(position, tolerance)
         result = self._vision.find_upgrade_station(frame, threshold, search_region=region)
         if result.found and result.best is not None:
             dx = abs(result.best.center[0] - position[0])
@@ -464,8 +482,8 @@ class _HandlersMixin:
             if grey and last_check is not None:
                 self.context.hold_grey_seconds += now - last_check
             last_check = now
-            if not self._device_available():
-                return True
+            if self._device_gone_during_hold():
+                raise _HoldDeviceUnavailable("Device unavailable during upgrade hold")
             gone = not station_seen() and (
                 not self._scrcpy_recovery(self._config.scrcpy_recovery.upgrade_delay)
                 or not station_seen()
@@ -546,7 +564,7 @@ class _HandlersMixin:
             next_check = now + config.early_stop_check_interval
             frame = self._vision.capture(max_y=max_y)
             misses = 0 if self._vision.stats_upgrade_affordable(frame) else misses + 1
-            if misses < 2:
+            if misses < _STATS_EARLY_STOP_MISSES:
                 return False
             self.context.stats_early += 1
             return True
@@ -623,7 +641,7 @@ class _HandlersMixin:
         return next_state
 
     def _update_box_scan_thumbnail(self, frame: np.ndarray) -> None:
-        thumb = _frame_thumbnail(frame)
+        thumb = frame_thumbnail(frame)
         previous = self._latest_thumb
         self._scan_delta = None if previous is None else float(np.abs(thumb - previous).mean())
         self._latest_thumb = thumb
@@ -662,18 +680,17 @@ class _HandlersMixin:
             )
             return 0, None
         opened = 0
-        for index, box in enumerate(clickable):
-            if index:
+        for index, candidate in enumerate(clickable):
+            box: MatchCandidate | None = candidate
+            if index:  # later crates may have moved since the first scan: find each one again
                 frame = self._vision.capture(max_y=box_search_y)
                 if (renovation := self._candidate_renovation_footer(frame)) is not None:
                     return opened, renovation
-                fresh = self._vision.find_boxes(frame)
-                refreshed = next((item for item in fresh
-                                  if item.bounding_box.iou(box.bounding_box) > 0.2
-                                  and self._is_clickable(item.center)), None)
-                if refreshed is None:
-                    continue
-                box = refreshed
+                box = next((item for item in self._vision.find_boxes(frame)
+                            if item.bounding_box.iou(candidate.bounding_box) > _BOX_REFRESH_MIN_IOU
+                            and self._is_clickable(item.center)), None)
+            if box is None:
+                continue
             if self._input.click(*box.center):
                 opened += 1
                 self._recent_box_clicks.append((*box.center, box.confidence))
@@ -759,11 +776,16 @@ class _HandlersMixin:
                 return flow.decide_check_new_level(
                     self.context, flow.NewLevelVerificationObservation(False, None, None)
                 )
+        return self._attempt_footer_transition(open_checked=candidate_checked_open)
 
+    def _attempt_footer_transition(self, *, open_checked: bool) -> State:
+        """The verified footer New Level badge: tap it and the dialog's transition point, then arm
+        the visual restaurant confirmation. open_checked: this step's frame already showed no Open
+        dialog."""
         targets = self._config.click_targets
         level = self._config.level_transition
         # An Open dialog belongs to a restaurant already reached, including at startup.
-        if not candidate_checked_open and self._vision.restaurant_start(self._vision.capture()):
+        if not open_checked and self._vision.restaurant_start(self._vision.capture()):
             return State.TRANSITION_LEVEL
         button_ok = self._input.click(*targets.new_level_button_pos)
         if button_ok and not self._sleep(level.confirmation_delay):
@@ -778,7 +800,7 @@ class _HandlersMixin:
             flow.NewLevelVerificationObservation(True, button_ok, transition_ok),
         )
         if next_state == State.CONFIRM_RESTAURANT:
-            self.context.nl_route = "footer"
+            self.context.nl_route = NewLevelRoute.FOOTER
             self.context.transition_pending = True
             self.context.transition_departed = True  # footer verified; Open absent before action
             self.context.transition_confirmations = 0
@@ -822,7 +844,7 @@ class _HandlersMixin:
             self.context, level, flow.TransitionLevelObservation(True, attempt, clicked)
         )
         if next_state == State.WAIT_FOR_UNLOCK:
-            self.context.nl_route = "open"  # the Open-button route; see _end_unlock_sequence
+            self.context.nl_route = NewLevelRoute.OPEN  # see _end_unlock_sequence
         return next_state
 
     def _handle_wait_for_unlock(self) -> State:
@@ -850,7 +872,7 @@ class _HandlersMixin:
                 self.context, level, flow.WaitForUnlockObservation(False, None, greyed)
             )
             if missed != State.WAIT_FOR_UNLOCK:  # attempts exhausted: back to the economy loop
-                self.context.nl_greyed_exits += cut_short
+                self.context.nl_greyed_exits += int(cut_short)
                 self._note_unlock_miss(frame, seen)
                 self._end_unlock_sequence(completed=False)
             return (State.OPEN_BOXES
@@ -924,6 +946,7 @@ class _HandlersMixin:
         moved = self._input.drag(x, y, x, destination, duration=scroll.duration)
         if not moved:
             return None
+        self.context.strategy_sweep_moves += 1
         logger.info("Station scroll %s (mouse drag %s): %s/%s gestures",
                     "down" if direction > 0 else "up", "up" if direction > 0 else "down",
                     self.context.strategy_scrolls, self._config.strategy.viewport_limit)
@@ -971,7 +994,7 @@ class _HandlersMixin:
         context = self.context
         if context.gameplay_phase == GameplayPhase.REVERSE_MIDDLE:
             return 1 if context.strategy_seek else -1
-        remaining = context.strategy_scrolls
+        remaining = context.strategy_sweep_moves
         scroll = self._config.scroll
         for cycle in range(1, scroll.max_cycles + 1):
             for direction in (1, -1):
@@ -1056,8 +1079,9 @@ class _HandlersMixin:
             if still is False:
                 context.invalidate_viewport()
                 context.strategy_seek = True
-                context.strategy_scrolls = context.strategy_stationary_count = 0
-            elif still is True and self._is_clickable(anchor):
+                context.restart_camera_search()
+            elif (still is True and anchor[1] >= _MIN_STATION_TARGET_Y
+                  and self._is_clickable(anchor)):
                 context.current_red_icon_index = 0
                 return State.CLICK_RED_ICON
             elif context.state_attempt >= self._config.upgrade_station.search_attempts:
@@ -1069,20 +1093,52 @@ class _HandlersMixin:
             return State.FIND_RED_ICONS
         if (current_target.center[1] < _MIN_STATION_TARGET_Y
                 or not self._is_clickable(current_target.center)):
-            moved = self._strategy_scroll(-1)
-            return State.UPGRADE_STATS if moved is not None else State.FIND_RED_ICONS
+            return self._scroll_station_into_view(current_target, frame)
         self._strategy_target_frame = frame
         context.strategy_anchor = current_target.center
         context.red_icons = [current_target]
         context.current_red_icon_index = 0
         return State.CLICK_RED_ICON
 
+    def _scroll_station_into_view(self, target: MatchCandidate, before: np.ndarray) -> State:
+        moved = self._strategy_scroll(-1)
+        if moved is None:
+            return State.FIND_RED_ICONS
+        if not moved:
+            return State.UPGRADE_STATS
+        observation = self._observe_station_targets(
+            self._vision.capture(), fresh_entry=False, prefer_visible=True,
+        )
+        if isinstance(observation, State):
+            return observation
+        if observation is None:
+            return State.UPGRADE_STATS
+        after, candidates = observation
+        shift = self._vision.viewport_shift(before, after)
+        if shift is None:
+            return State.UPGRADE_STATS
+        x, y = target.center[0] + shift[0], target.center[1] + shift[1]
+        bottom = self._vision.world_bottom(after)
+        if not (0 <= x < after.shape[1] and _MIN_STATION_TARGET_Y <= y < bottom
+                and self._is_clickable((x, y))):
+            return State.UPGRADE_STATS
+        nearby = [
+            candidate for candidate in candidates
+            if _MIN_STATION_TARGET_Y <= candidate.center[1] < bottom
+            and self._is_clickable(candidate.center)
+            and math.dist(candidate.center, (x, y)) < self._config.red_icon.fast_min_distance
+        ]
+        if len(nearby) == 1:
+            self._lock_station_target(nearby[0], after)
+        return State.UPGRADE_STATS
+
     def _observe_station_targets(
         self, frame: np.ndarray, *, fresh_entry: bool, prefer_visible: bool,
     ) -> tuple[np.ndarray, list[MatchCandidate]] | State | None:
         context = self.context
         can_confirm = (
-            not context.strategy_seek or fresh_entry or context.strategy_stationary_count >= 2
+            not context.strategy_seek or fresh_entry
+            or context.strategy_stationary_count >= _EDGE_STILL_CHECKS
         )
         if not can_confirm and not prefer_visible:
             return frame, []
@@ -1135,24 +1191,9 @@ class _HandlersMixin:
         if (ready_frame is not frame
                 and (renovation := self._candidate_renovation_footer(ready_frame)) is not None):
             return renovation
+        if (tracked_state := self._continue_tracked_station(ready_frame)) is not None:
+            return tracked_state
         context = self.context
-        if flow.start_detour(context, self._clock(),
-                             self._config.strategy.first_station_timeout_seconds):
-            # The first station's own view: its camera offset is measured against this frame.
-            reference = self._strategy_target_frame
-            self._detour_frames = {} if reference is None else {DetourRole.FIRST: reference}
-            return self._scroll_into_detour()
-        if (context.gameplay_phase == GameplayPhase.ALTERNATE
-                and (switched := self._steady_detour(ready_frame)) is not None):
-            return switched
-        tracked = (context.strategy_anchor is not None
-                   and context.target_viewport == context.viewport and bool(context.red_icons))
-        if (tracked and context.gameplay_phase == GameplayPhase.ALTERNATE
-                and (gated := self._gate_detour_tap(ready_frame)) is not None):
-            return gated
-        if (context.strategy_anchor is not None and context.target_viewport == context.viewport
-                and context.red_icons):
-            return self._reuse_station_anchor(ready_frame, context.strategy_anchor)
 
         # ponytail: only confirmed arrivals reset the camera; manual resumes retain the sweep.
         fresh_entry = (context.strategy_fresh_entry > 0
@@ -1196,14 +1237,37 @@ class _HandlersMixin:
             return self._scroll_for_missing_station()
         if target.center[1] < _MIN_STATION_TARGET_Y or not self._is_clickable(target.center):
             # Leave room above the station for a complete Level/MAX panel below the HUD.
-            moved = self._strategy_scroll(-1)
-            return State.UPGRADE_STATS if moved is not None else State.FIND_RED_ICONS
+            return self._scroll_station_into_view(target, fresh)
         return self._lock_station_target(target, fresh)
+
+    def _continue_tracked_station(self, ready_frame: np.ndarray) -> State | None:
+        """What comes before any new station search: start the detour once FIRST ran out of time,
+        keep ALTERNATE on its two stations and gate its taps, or reuse the locked station. None:
+        nothing is tracked, so the search runs."""
+        context = self.context
+        if flow.start_detour(context, self._clock(),
+                             self._config.strategy.first_station_timeout_seconds):
+            # The first station's own view: its camera offset is measured against this frame.
+            reference = self._strategy_target_frame
+            self._detour_frames = {} if reference is None else {DetourRole.FIRST: reference}
+            return self._scroll_into_detour()
+        if (context.gameplay_phase == GameplayPhase.ALTERNATE
+                and (switched := self._steady_detour(ready_frame)) is not None):
+            return switched
+        tracked = (context.strategy_anchor is not None
+                   and context.target_viewport == context.viewport and bool(context.red_icons))
+        if (tracked and context.gameplay_phase == GameplayPhase.ALTERNATE
+                and (gated := self._gate_detour_tap(ready_frame)) is not None):
+            return gated
+        # Read again: the tap gate can drop the lock to re-pick the second station.
+        if (context.strategy_anchor is not None and context.target_viewport == context.viewport
+                and context.red_icons):
+            return self._reuse_station_anchor(ready_frame, context.strategy_anchor)
+        return None
 
     def _lock_station_target(self, target: MatchCandidate, frame: np.ndarray) -> State:
         context = self.context
-        context.strategy_scrolls = 0
-        context.strategy_stationary_count = 0
+        context.restart_camera_search()
         context.strategy_anchor = target.center
         context.target_viewport = context.viewport
         context.red_icons = [target]
@@ -1334,13 +1398,13 @@ class _HandlersMixin:
                 self._leave_detour(f"camera offset to the {name} station could not be measured")
                 return None
             return State.UPGRADE_STATS if moved else State.FIND_RED_ICONS
-        target = _shifted(station, *shift)
+        target = shifted_candidate(station, *shift)
         x, y = target.center
         if not 0 <= x < frame.shape[1]:
             self._leave_detour(f"the {name} station moved out of the view sideways")
             return None
         context.detour_search_scrolls = 0
-        if (_MIN_STATION_TARGET_Y <= y < self._vision._world_bottom(frame)
+        if (_MIN_STATION_TARGET_Y <= y < self._vision.world_bottom(frame)
                 and self._is_clickable(target.center)):
             logger.info("Alternation: %s station re-measured: camera offset (%d, %d); %s -> %s",
                         name, *shift, station.center, target.center)
@@ -1465,9 +1529,9 @@ class _HandlersMixin:
             logger.info("Stable visible %s station selected before camera sweep",
                         context.gameplay_phase.value)
             return None
-        if context.strategy_stationary_count >= 2:
+        if context.strategy_stationary_count >= _EDGE_STILL_CHECKS:
             context.strategy_seek = False
-            context.strategy_scrolls = context.strategy_stationary_count = 0
+            context.restart_camera_search()
             return None
         edge_direction = -1 if context.gameplay_phase == GameplayPhase.FIRST else 1
         # Verify a possible endpoint before the sweep reverses away from it.
@@ -1489,11 +1553,11 @@ class _HandlersMixin:
             return State.FIND_RED_ICONS
         context.strategy_stationary_count = 0 if moved else context.strategy_stationary_count + 1
         if (context.gameplay_phase == GameplayPhase.REVERSE_MIDDLE
-                and context.strategy_stationary_count >= 2
+                and context.strategy_stationary_count >= _EDGE_STILL_CHECKS
                 and not context.strategy_reanchored):
             context.strategy_reanchored = True
             context.strategy_seek = True
-            context.strategy_scrolls = context.strategy_stationary_count = 0
+            context.restart_camera_search()
         return State.UPGRADE_STATS
 
     def _end_unlock_sequence(self, *, completed: bool) -> None:
@@ -1501,7 +1565,7 @@ class _HandlersMixin:
         entered (footer badge or Open button, set by the handler that sent it to WAIT_FOR_UNLOCK).
         """
         context = self.context
-        route = context.nl_route or "other"
+        route = context.nl_route or NewLevelRoute.OTHER
         context.nl_route = None
         context.nl_attempts[route] = context.nl_attempts.get(route, 0) + 1
         if completed:

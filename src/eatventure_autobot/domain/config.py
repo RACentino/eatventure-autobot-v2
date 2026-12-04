@@ -122,7 +122,7 @@ class RedIconDetectionConfig:
 @dataclass(frozen=True, slots=True)
 class BoxDetectionConfig:
     # Reset from box1-4.png's actual alpha-masked pixel colors (hue ~10-24, orange/gold, S~100-190,
-    # V~135-255), cross-checked against live-captured crate pixels (see tools/box_heatmap_test.py).
+    # V~135-255), cross-checked against live-captured crate pixels (a box heat-map run).
     # An earlier, wider attempt (hue 8-28 + a low-saturation highlight range) collided with other
     # warm-toned UI (order icons, counter surfaces) and produced false positives on a live frame —
     # this single consolidated range was verified against a live capture to land true-positive
@@ -282,6 +282,7 @@ class FlowTimingConfig:
     # mechanism: an earlier greenfield-only "no progress across changing states" addition was
     # removed after live evidence showed it resetting the oscillating scroll search before it could
     # complete a widening sweep, actively preventing the progress it was meant to detect.
+    # 0 turns the watchdog off.
     state_stall_timeout_seconds: float = 13.5
     # Idle-loop wake period after every step (also the hotkey poll and the stats-panel poll
     # floor): the smallest nonzero wait. At ~2.4 steps/s it adds ~0.24% to run time; 0 would
@@ -434,7 +435,8 @@ class ScrollConfig:
     # Strategy mode (_strategy_scroll) waits post_scroll_settle + interval_pause blind, then samples
     # every strategy.target_observation_interval until two consecutive still pairs, within
     # max(12, ceil(12 x settle / interval)) samples, so the settle also sets the give-up allowance
-    # (~12 x settle); running out raises the viewport error that stops the bot. Replayed on 12
+    # (~12 x settle); running out resets the station search in-flow
+    # (StrategyConfig.viewport_error_reset; False restores the self-stop). Replayed on 12
     # recorded 0.2 s drags at interval 0.05, every setting below exited on a frame at rest: settle
     # 0.15 + pause 0.05 at 646 ms mean / 770 max after the release; settle 0.25-0.35 + pause 0.05
     # at 663-665 mean / 784-808 max. Settle 0 leaves only 12 samples, which ran out on 1 of 12
@@ -605,7 +607,7 @@ class StrategyConfig:
     camera_edge_checks_first: bool = False
     max_templates: tuple[str, ...] = ("stationMax", "stationMaxSmall", "stationMaxMedium")
     locked_template: str = "stationLocked"
-    locked_threshold: float = 0.975  # native cash-gap controls score as low as0.97576
+    locked_threshold: float = 0.975  # native cash-gap controls score as low as 0.97576
     locked_price_hsv: HsvGate = HsvGate((
         HsvRange((0, 180, 150), (10, 255, 255)),
         HsvRange((170, 180, 150), (179, 255, 255)),
