@@ -331,7 +331,7 @@ class ClickTargetConfig:
 @dataclass(frozen=True, slots=True)
 class StatsUpgradeConfig:
     # Operator pins: a 1.5 s burst with a 16 ms pause between taps.
-    click_duration: float = 1.5
+    click_duration: float = 5
     click_delay: float = 0.016
     # Added dwell only: native input still sends separate ordered press/release events. 0: a 0 ms
     # press registered (6/6 live taps), and throughput (taps per burst), not response latency, is
@@ -474,17 +474,19 @@ class ScrollConfig:
 
 @dataclass(frozen=True, slots=True)
 class DeviceConfig:
-    """The selected phone over adb: which device, the scrcpy window started at Z start, and the
-    log-only Android focus check. The dead-game relaunch and frozen-mirror repair that lived here
-    were removed on 2026-12-03: over 75.9 h they relaunched the game 79 times and kept the bot
-    stopped >= 17.1 h (22.5 %), judging a frozen picture as a dead game."""
+    """The selected phone over adb: which device, the scrcpy window started at Z start, the Android
+    focus check and the crash / force-close recovery it gates. The dead-game relaunch and
+    frozen-mirror repair that lived here were removed on 2026-12-03: over 75.9 h they relaunched the
+    game 79 times and kept the bot stopped >= 17.1 h (22.5 %), judging a frozen picture as a dead
+    game. The recovery below judges no picture: only Android's own focus answer, held for
+    game_away_seconds and confirmed once more, starts a launch, and nothing is force-stopped."""
 
     adb_path: str = "adb"
     device_serial: str | None = None
     scrcpy_path: str = "scrcpy"
-    # The game's package is found once at start, for the log-only focus check: the single
-    # installed package whose id contains this (case-insensitive). Zero or several matches turn
-    # the focus log off rather than guess. Checked on the real phone (09-30): the game is
+    # The game's package is found once at start, for the focus check and the game launch: the
+    # single installed package whose id contains this (case-insensitive). Zero or several matches
+    # turn both off rather than guess. Checked on the real phone (09-30): the game is
     # com.hwqgrhhjfd.idlefastfood. "eatventure" matches nothing there, and "food" also matches
     # com.global.foodpanda.android.
     package_hint: str = "idlefastfood"
@@ -501,10 +503,20 @@ class DeviceConfig:
     command_timeout: float = 10.0
     # The 1 Hz device check (adb devices + dumpsys window displays, ~70-106 ms measured) runs on a
     # background thread while the bot runs; the step reads its latest result instead of blocking.
-    # The disconnect reaction stays on the bot thread. The thread also runs the log-only Android
-    # focus check, so False turns that log off. A result older than 2.5 s, or a forced check,
-    # still runs the adb call synchronously. False = the old blocking check.
+    # The disconnect reaction stays on the bot thread. The thread also runs the Android focus
+    # check, so False turns the focus log and the crash recovery off. A result older than 2.5 s,
+    # or a forced check, still runs the adb call synchronously. False = the old blocking check.
     background_device_poll: bool = True
+    # Crash / force-close recovery (EatventureBot._recover_game): Android must report the game not
+    # in front for this long, on the 1 Hz poll above, before the bot checks once more and launches
+    # it. Owner's choice (2026-12-07). On 2026-12-06 18:53 the game crashed to the MIUI launcher;
+    # the poll saw it within 1 s, but the bot kept dragging on the launcher for 4.5 h. Since the
+    # 2026-12-03 focus fix the log holds no false "not in front". 0 disables.
+    game_away_seconds: float = 60.0
+    # After the launch brings the game to the front: no input for this long while it loads, so no
+    # tap lands on the loading screen or the Offline Earnings "Collect x2" (ad) button. The owner's
+    # 2026-10-06 relaunch settle. UNMEASURED: the game's cold-start time on this phone.
+    game_launch_settle_seconds: float = 60.0
 
 
 @dataclass(frozen=True, slots=True)
