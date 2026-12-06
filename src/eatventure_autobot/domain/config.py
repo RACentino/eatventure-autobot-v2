@@ -267,7 +267,7 @@ class InputTimingConfig:
 
 @dataclass(frozen=True, slots=True)
 class FlowTimingConfig:
-    upgrades_before_stats: int = 1
+    upgrades_before_stats: int = 2
     # 1.5 x (the longest legitimate same-state chain + one red-X storm), rounded up to 0.5 s. The
     # longest chain is strategy FIND_RED_ICONS escalating over upgrade_station.search_attempts (5)
     # passes, each with one panel dismissal: X check 31 + preamble 46 + dismissal 971 (panel 107,
@@ -342,9 +342,10 @@ class StatsUpgradeConfig:
     # 2 x the measured max: only a panel that never opens waits it out, and a short deadline would
     # skip a whole burst.
     panel_ready_timeout: float = 0.5
-    # Early stop (owner ruling 2026-12-02): the burst ends once the upgrade button has stopped
-    # looking affordable on 2 checks in a row; click_duration stays the cap. The 2026-12-01/02
-    # burst probe saw the button stop reading affordable by 1.07 s in 17 of 20 bursts.
+    # Early stop (owner ruling 2026-12-02): the burst ends once the upgrade button reads spent
+    # (spent_hsv) on 2 checks with no affordable read between, or reads neither affordable nor
+    # spent on 5 checks in a row (owner ruling 2026-12-06: ~0.5 s of taps on an unknown overlay at
+    # most); click_duration stays the cap.
     early_stop: bool = True
     # One partial capture between taps per check: 0.1 s ends the burst within ~0.2 s of the button
     # greying and costs about one tap in twenty.
@@ -356,6 +357,15 @@ class StatsUpgradeConfig:
     affordable_zone: Zone = Zone(298, 317, 292, 297)
     # Any hue; S >= 100 passes only the blue button, V >= 230 also rejects the grey one.
     affordable_hsv: HsvGate = HsvGate((HsvRange((0, 100, 230), (179, 255, 255)),), 0.5)
+    # The same band read positively as "nothing to buy": the grey button (S 0 / V 204) or white
+    # (S 0 / V 255: all purchased, or a popup over it). Owner report 2026-12-06: bursts quit while
+    # the button was still blue. A blue button dimmed 10% (pressed or fading) fails affordable_hsv
+    # on V, and a row 4-10 px off its rest lands the band on the row background (S 0 / V 229);
+    # both read neither gate, so they no longer count toward the early stop. Ceiling: a row
+    # 14-24 px off its rest puts the band on the white gap between rows, which reads spent.
+    spent_hsv: HsvGate = HsvGate(
+        (HsvRange((0, 0, 190), (179, 30, 218)), HsvRange((0, 0, 250), (179, 30, 255))), 0.5
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -648,17 +658,17 @@ class StrategyConfig:
     # middle pass, in-flow. A cash unlock makes the game ignore taps on the new station for a while
     # (bot.log 2026-12-02, 7 unlocks: taps 8.1-20.5 s after the unlock opened nothing, taps at 26.5
     # and 36.6 s worked), well inside this limit.
-    first_station_timeout_seconds: float = 120.0
+    first_station_timeout_seconds: float = 90.0
     # Station scroll gestures (~ScrollConfig.pixel_step each) from the first station's view down to
     # the second station's (cursor drag up), and back up (cursor drag down). Each switch re-locks
     # the station at its stored point (dead reckoning: a cash-gated first station shows no arrow to
     # re-detect), so the two counts must bring the camera back to about the same view; tune them
     # against a measured round trip. 0 down picks the second from the first station's own view.
-    first_detour_scrolls_down: int = 1
-    first_detour_scrolls_up: int = 1
+    first_detour_scrolls_down: int = 2 
+    first_detour_scrolls_up: int = 2
     # Station panels opened on one station before switching to the other (the owner's "one visit
     # each"). A visit is a panel that opened (MAX, affordable or greyed), not an ignored tap.
-    first_detour_visits: int = 1
+    first_detour_visits: int = 2
     # The detour's only viable stations can sit in the first station's column at or above its old
     # row: that may be the first station itself, so there is no alternation; that station gets this
     # long, then LAST.

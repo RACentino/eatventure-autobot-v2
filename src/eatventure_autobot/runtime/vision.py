@@ -973,13 +973,19 @@ class GameVision:
         """The stats panel's upgrade button still reads affordable: its text-free band
         (StatsUpgradeConfig.affordable_zone) inside affordable_hsv. Grey (cash ran out) and white
         (all purchased, or another popup over it) read False, as does a frame too short for it."""
-        config = self._config.stats_upgrade
-        zone = config.affordable_zone
+        return self._stats_band_matches(frame, self._config.stats_upgrade.affordable_hsv)
+
+    def stats_upgrade_spent(self, frame: np.ndarray) -> bool:
+        """The same band positively reads "nothing to buy" (StatsUpgradeConfig.spent_hsv): the
+        grey button or white. A dimmed or moving blue button reads neither this nor affordable."""
+        return self._stats_band_matches(frame, self._config.stats_upgrade.spent_hsv)
+
+    def _stats_band_matches(self, frame: np.ndarray, gate: HsvGate) -> bool:
+        zone = self._config.stats_upgrade.affordable_zone
         bottom = zone.y_min + 1 if zone.y_max is None else zone.y_max + 1
         patch = frame[zone.y_min:bottom, zone.x_min:zone.x_max + 1]
         if patch.shape[0] < bottom - zone.y_min or patch.size == 0:
             return False
-        gate = config.affordable_hsv
         mask = hsv_ranges_mask(cv2.cvtColor(patch, cv2.COLOR_BGR2HSV), gate.ranges)
         return cv2.countNonZero(mask) / mask.size >= gate.min_match_ratio
 

@@ -163,7 +163,7 @@ class _TelemetryMixin:
             "frame_delta_5m=%s close_clicks=%d "
             "close_suppressed=%d close_check_s=%.1f close_top=%s "
             "box_zone_skips=%d box_click_fails=%d box_floods=%d stats_checks=%d stats_hits=%d "
-            "stats_early=%d stats_burst_ms=%s "
+            "stats_early=%d stats_burst_ms=%s stats_unk=%d/%d stats_rescued=%d "
             "post_scroll_boxes=%d check_unlock_clicks=%d box_gap_ms=%s nl_greyed_exits=%d "
             "nl_routes=%s "
             "panels=%s post_unlock=%s rereads=%d max_forgotten=%d dismissals=%d dismiss_reopens=%d "
@@ -193,6 +193,9 @@ class _TelemetryMixin:
             context.stats_hits,
             context.stats_early,
             _popup_summary(context.stats_burst_ms),
+            context.stats_unk_reads,
+            context.stats_unk_stops,
+            context.stats_rescued,
             context.post_scroll_boxes,
             context.check_unlock_clicks,
             _popup_summary(context.box_gap_ms),

@@ -63,7 +63,7 @@ FLOW_REVISION = (
     "nonblocking-hold-device-check-v1; guarded-hold-and-start-v2; template-consensus-v2; "
     "confirmed-station-reframe-v2; panel-header-pass-v1; waiting-panel-reread-v1; "
     "verify-reuses-read-v1; stats-close-in-handler-v1; idle-tap-reuses-frame-v1; "
-    "popup-fresh-hold-and-vision-throughput-v1"
+    "popup-fresh-hold-and-vision-throughput-v1; stats-stop-needs-grey-v1"
 )
 
 

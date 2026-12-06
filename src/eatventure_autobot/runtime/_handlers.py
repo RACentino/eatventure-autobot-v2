@@ -50,6 +50,7 @@ _MIN_STATION_TARGET_Y = 300
 _STRICT_SEARCH_ATTEMPTS = 2
 # The stats burst ends after this many not-affordable reads in a row (one odd frame never does).
 _STATS_EARLY_STOP_MISSES = 2
+_STATS_UNKNOWN_STOP_READS = 5  # owner ruling 2026-12-06: ~0.5 s of reads that are neither
 # A re-detected box is the same crate when it overlaps the first detection by more than this.
 _BOX_REFRESH_MIN_IOU = 0.2
 # Still gestures toward an edge that prove the camera is at it.
@@ -639,26 +640,38 @@ class _HandlersMixin:
 
     def _stats_burst_stop(self) -> Callable[[], bool] | None:
         """The burst's early stop (StatsUpgradeConfig.early_stop): at most one partial capture per
-        early_stop_check_interval, and True once the upgrade button has read not-affordable on two
-        checks in a row (one odd frame never ends a burst)."""
+        early_stop_check_interval. True once the upgrade button has read spent (grey or white) on
+        two checks with no affordable read between, or has read neither affordable nor spent on
+        _STATS_UNKNOWN_STOP_READS checks in a row. A pressed, fading or sliding blue button reads
+        neither, so it no longer ends a burst that still has something to buy."""
         config = self._config.stats_upgrade
         if not config.early_stop:
             return None
         max_y = (config.affordable_zone.y_max or 0) + 1
         next_check = self._clock()
-        misses = 0
+        spent = not_blue = 0
 
         def stop() -> bool:
-            nonlocal next_check, misses
+            nonlocal next_check, spent, not_blue
             now = self._clock()
             if now < next_check:
                 return False
             next_check = now + config.early_stop_check_interval
             frame = self._vision.capture(max_y=max_y)
-            misses = 0 if self._vision.stats_upgrade_affordable(frame) else misses + 1
-            if misses < _STATS_EARLY_STOP_MISSES:
+            if self._vision.stats_upgrade_affordable(frame):
+                # The pre-2026-12-06 rule ended the burst on any 2 non-affordable reads in a row.
+                self.context.stats_rescued += int(not_blue >= _STATS_EARLY_STOP_MISSES)
+                spent = not_blue = 0
+                return False
+            not_blue += 1
+            if self._vision.stats_upgrade_spent(frame):
+                spent += 1
+            else:
+                self.context.stats_unk_reads += 1
+            if spent < _STATS_EARLY_STOP_MISSES and not_blue < _STATS_UNKNOWN_STOP_READS:
                 return False
             self.context.stats_early += 1
+            self.context.stats_unk_stops += int(spent < _STATS_EARLY_STOP_MISSES)
             return True
 
         return stop

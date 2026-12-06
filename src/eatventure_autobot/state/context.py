@@ -125,6 +125,11 @@ class FlowContext:
     # finished burst tapped in ms (the last 500).
     stats_early: int = 0
     stats_burst_ms: deque[int] = field(default_factory=_recent)
+    # Early-stop reads that were neither affordable nor spent, the stops they caused, and the
+    # affordable reads that came after 2 non-affordable ones (where the old rule had already quit).
+    stats_unk_reads: int = 0
+    stats_unk_stops: int = 0
+    stats_rescued: int = 0
     post_scroll_boxes: int = 0
     stall_alerts: int = 0  # times the idle-scroll stall alert fired
     # CHECK_UNLOCK entries whose `unlock` click landed (sizes the unlock_settle_delay after it).
