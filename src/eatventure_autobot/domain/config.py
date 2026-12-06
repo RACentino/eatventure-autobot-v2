@@ -668,7 +668,7 @@ class StrategyConfig:
     first_detour_scrolls_up: int = 2
     # Station panels opened on one station before switching to the other (the owner's "one visit
     # each"). A visit is a panel that opened (MAX, affordable or greyed), not an ignored tap.
-    first_detour_visits: int = 2
+    first_detour_visits: int = 5
     # The detour's only viable stations can sit in the first station's column at or above its old
     # row: that may be the first station itself, so there is no alternation; that station gets this
     # long, then LAST.
