@@ -551,14 +551,20 @@ def enter_last(context: FlowContext) -> None:
     context.clear_detour()
 
 
+def detour_due(context: FlowContext, now: float, timeout: float) -> bool:
+    """FIRST has run out of time with a valid lock: start_detour would act now. Timeout 0
+    disables."""
+    started = context.first_started_at
+    return not (context.gameplay_phase != GameplayPhase.FIRST or timeout <= 0 or started is None
+                or now - started < timeout or context.strategy_anchor is None
+                or context.target_viewport != context.viewport or not context.red_icons)
+
+
 def start_detour(context: FlowContext, now: float, timeout: float) -> bool:
     """FIRST ran out of time: switch to ALTERNATE with the first station stored as locked in its
     own view (the column rule's reference and the point a switch back re-locks); the second
     station is picked after the scroll down. Needs a valid FIRST lock; timeout 0 disables."""
-    started = context.first_started_at
-    if (context.gameplay_phase != GameplayPhase.FIRST or timeout <= 0 or started is None
-            or now - started < timeout or context.strategy_anchor is None
-            or context.target_viewport != context.viewport or not context.red_icons):
+    if not detour_due(context, now, timeout):
         return False
     context.gameplay_phase = GameplayPhase.ALTERNATE
     context.detour_stations = [context.red_icons[0]]

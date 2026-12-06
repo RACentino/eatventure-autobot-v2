@@ -13,7 +13,7 @@ import numpy as np
 
 from eatventure_autobot.domain.config import BotConfig
 from eatventure_autobot.domain.protocols import Notifier
-from eatventure_autobot.domain.state import NewLevelRoute, State
+from eatventure_autobot.domain.state import NewLevelRoute, State, StationPanel
 from eatventure_autobot.domain.types import Point, TemplateExplanation
 from eatventure_autobot.runtime.vision import GameVision
 from eatventure_autobot.state.context import FlowContext, LevelMark
@@ -46,6 +46,20 @@ def _popup_summary(samples: Collection[int]) -> str:
         return ordered[round(share * (len(ordered) - 1))]
 
     return f"{pick(0.5)}/{pick(0.95)}/{ordered[-1]}"
+
+
+# Short labels for the panel-verdict tallies on the metrics line.
+_PANEL_LABELS = (
+    (StationPanel.AFFORDABLE, "aff"),
+    (StationPanel.LOCKED, "grey"),
+    (StationPanel.MAX, "max"),
+    (StationPanel.UNKNOWN, "unk"),
+)
+
+
+def _panel_mix(counts: dict[StationPanel, int]) -> str:
+    """'aff:12,grey:30,max:4,unk:2': station panel verdicts by kind."""
+    return ",".join(f"{label}:{counts.get(panel, 0)}" for panel, label in _PANEL_LABELS)
 
 
 def _nl_routes(attempts: dict[NewLevelRoute, int], done: dict[NewLevelRoute, int]) -> str:
@@ -152,6 +166,8 @@ class _TelemetryMixin:
             "stats_early=%d stats_burst_ms=%s "
             "post_scroll_boxes=%d check_unlock_clicks=%d box_gap_ms=%s nl_greyed_exits=%d "
             "nl_routes=%s "
+            "panels=%s post_unlock=%s rereads=%d max_forgotten=%d dismissals=%d dismiss_reopens=%d "
+            "nl_hits=in:%d,out:%d still_gestures=%d "
             "calls=%s | %s",
             self._config_fingerprint,
             total,
@@ -182,6 +198,15 @@ class _TelemetryMixin:
             _popup_summary(context.box_gap_ms),
             context.nl_greyed_exits,
             _nl_routes(context.nl_attempts, context.nl_done),
+            _panel_mix(context.panel_reads),
+            _panel_mix(context.post_unlock_reads),
+            context.rereads,
+            context.max_forgotten,
+            context.dismissals,
+            context.dismiss_reopens,
+            context.nl_hits_inside,
+            context.nl_hits_outside,
+            context.still_gestures,
             ",".join(f"{state.name}:{count}" for state, count in self._state_calls.items() if count)
             or "-",
             shares or "-",

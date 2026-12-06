@@ -6,6 +6,7 @@ threshold/HSV/region lookups out of the handlers, so a handler reads as flow, no
 import logging
 import math
 import time
+from dataclasses import dataclass
 from itertools import groupby
 
 import cv2
@@ -202,6 +203,23 @@ def _partial_arrow_targets(
     return targets
 
 
+@dataclass(frozen=True, slots=True)
+class _PanelHeader:
+    """A station-panel template cut to its visible header (the rest of it is transparent), and
+    where that cut sits inside the whole template."""
+
+    template_name: str  # the registered cut
+    offset: Point  # the cut's top-left inside the whole template
+    crop_size: tuple[int, int]
+    template_size: tuple[int, int]
+
+    @property
+    def center_shift(self) -> Point:
+        """Where the cut's match centre sits relative to the whole template's centre."""
+        return (self.offset[0] + self.crop_size[0] // 2 - self.template_size[0] // 2,
+                self.offset[1] + self.crop_size[1] // 2 - self.template_size[1] // 2)
+
+
 def shifted_candidate(candidate: MatchCandidate, dx: int, dy: int) -> MatchCandidate:
     """A candidate found inside a cropped area, expressed in full-frame coordinates."""
     box = candidate.bounding_box
@@ -230,6 +248,7 @@ class GameVision:
         self._loaded: set[str] = set()
         self._last_relocate_at = 0.0
         self._panel_template_sizes: dict[str, tuple[int, int]] = {}
+        self._panel_headers: dict[str, _PanelHeader] = {}
         self._panel_cache: tuple[
             np.ndarray, tuple[tuple[int, ...], BoundingBox | None, StrategyConfig],
             BoundingBox | None,
@@ -242,6 +261,7 @@ class GameVision:
         self._loaded.clear()
         self._panel_cache = None
         self._panel_template_sizes.clear()
+        self._panel_headers.clear()
         baseline = self._required_template_names()
         strategy = self._config.strategy
         panel_templates = (strategy.panel_template, strategy.unlock_panel_template)
@@ -261,6 +281,8 @@ class GameVision:
                 self._loaded.add(name)
                 if size is not None and name in panel_templates:
                     self._panel_template_sizes[name] = size
+                    crop_name, offset, crop_size = self._matcher.register_visible_crop(name)
+                    self._panel_headers[name] = _PanelHeader(crop_name, offset, crop_size, size)
             except DetectionError as exc:
                 logger.error("Template '%s' could not be loaded: %s", name, exc)
                 failed.append(name)
@@ -375,13 +397,18 @@ class GameVision:
     # --- single-template reads -----------------------------------------------------------
 
     def find_new_level_button(self, frame: np.ndarray) -> MatchResult:
-        return self._find_one(frame, NEW_LEVEL_TEMPLATE, self._config.thresholds.new_level)
+        if NEW_LEVEL_TEMPLATE not in self._loaded:
+            return MatchResult(found=False, best=None)
+        return self._matcher.find_template(
+            frame, NEW_LEVEL_TEMPLATE, self._config.thresholds.new_level, reject_by_red=True,
+        )
 
     def find_unlock_button(
         self, frame: np.ndarray, search_region: BoundingBox | None = None,
+        *, raw: bool = False,
     ) -> MatchResult:
-        return self._find_one(frame, UNLOCK_TEMPLATE, self._config.thresholds.unlock,
-                              search_region=search_region)
+        threshold = 0.0 if raw else self._config.thresholds.unlock
+        return self._find_one(frame, UNLOCK_TEMPLATE, threshold, search_region=search_region)
 
     def find_upgrade_station(
         self, frame: np.ndarray, threshold: float | None = None,
@@ -480,33 +507,52 @@ class GameVision:
         # Keep only one exact observation; a copy also detects reused capture buffers changing.
         observed = pixels.copy()
         height, width = frame.shape[:2]
-        blurred = cv2.GaussianBlur(pixels, (3, 3), 0)
-        # A visible masked header can fit while its transparent template border overhangs.
-        for padding in (0, width):
-            image = (blurred if not padding else cv2.copyMakeBorder(
-                blurred, padding, padding, padding, padding, cv2.BORDER_CONSTANT
-            ))
-            origin_x, origin_y = crop_x - padding, crop_y - padding
-            region = (None if not padding else BoundingBox(
-                padding, padding, padding + width, padding + height
-            ))
-            if centers is not None:
-                region = BoundingBox(
-                    centers.x_min - origin_x, centers.y_min - origin_y,
-                    centers.x_max - origin_x, centers.y_max - origin_y,
-                )
-            for name in names:
-                panel = self._find_one(image, name, config.panel_threshold, search_region=region)
-                if panel.best is not None:
-                    box = panel.best.bounding_box
-                    left, top = max(0, box.x_min + origin_x), max(0, box.y_min + origin_y)
-                    right = min(width, box.x_max + origin_x)
-                    bottom = min(height, box.y_max + origin_y)
-                    if left < right and top < bottom:
-                        bounds = BoundingBox(left, top, right, bottom)
-                        self._panel_cache = (observed, cache_key, bounds)
-                        return bounds
-        self._panel_cache = (observed, cache_key, None)
+        headers = [self._panel_headers[name] for name in names
+                   if name in self._panel_headers and name in self._loaded]
+        bounds = self._panel_header_bounds(
+            cv2.GaussianBlur(pixels, (3, 3), 0), headers, (crop_x, crop_y), (width, height),
+            BoundingBox(0, 0, width, height) if centers is None else centers,
+        )
+        self._panel_cache = (observed, cache_key, bounds)
+        return bounds
+
+    def _panel_header_bounds(
+        self, blurred: np.ndarray, headers: list[_PanelHeader], crop_origin: Point,
+        frame_size: tuple[int, int], centers: BoundingBox,
+    ) -> BoundingBox | None:
+        """The first header (in template order) whose whole template centre falls in `centers`
+        (frame coordinates), as the whole template's box clipped to the frame. Only the visible
+        header is matched, on `blurred` with a black border one header wide: a header at the frame
+        edge still matches while its template's transparent border hangs outside. (This replaced a
+        full-frame pass plus a second pass on the frame padded by its own width: same placements,
+        ~2x cheaper. The one difference, by design: with two headers on screen at once, which the
+        game never shows, a whole-template fit no longer outranks an edge fit.)"""
+        if not headers:
+            return None
+        pad_x = max(header.crop_size[0] for header in headers) - 1
+        pad_y = max(header.crop_size[1] for header in headers) - 1
+        image = cv2.copyMakeBorder(blurred, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT)
+        origin_x, origin_y = crop_origin[0] - pad_x, crop_origin[1] - pad_y
+        width, height = frame_size
+        threshold = self._config.strategy.panel_threshold
+        for header in headers:
+            shift_x, shift_y = header.center_shift
+            to_x, to_y = shift_x - origin_x, shift_y - origin_y  # frame centre -> header centre
+            region = BoundingBox(centers.x_min + to_x, centers.y_min + to_y,
+                                 centers.x_max + to_x, centers.y_max + to_y)
+            found = self._matcher.find_template(
+                image, header.template_name, threshold, search_region=region,
+            )
+            if found.best is None:
+                continue
+            box = found.best.bounding_box
+            full_left = box.x_min - header.offset[0] + origin_x
+            full_top = box.y_min - header.offset[1] + origin_y
+            left, top = max(0, full_left), max(0, full_top)
+            right = min(width, full_left + header.template_size[0])
+            bottom = min(height, full_top + header.template_size[1])
+            if left < right and top < bottom:
+                return BoundingBox(left, top, right, bottom)
         return None
 
     def station_panel(
@@ -672,7 +718,20 @@ class GameVision:
             stable[start:max(start, end), left:max(left, right)] = 0
         return images, cv2.erode(stable, np.ones((31, 31), dtype=np.uint8))
 
-    def positional_station_targets(self, frame: np.ndarray) -> list[MatchCandidate]:
+    def station_target_groups(
+        self, frame: np.ndarray,
+    ) -> tuple[list[MatchCandidate], list[MatchCandidate]]:
+        """FIRST and LAST read both kinds of station from the same outline."""
+        if self.world_bottom(frame) <= _WORLD_SEARCH_TOP:
+            return [], []
+        outline = _station_outline(frame)
+        return self.station_targets(frame, outline=outline), self.positional_station_targets(
+            frame, outline=outline,
+        )
+
+    def positional_station_targets(
+        self, frame: np.ndarray, *, outline: np.ndarray | None = None,
+    ) -> list[MatchCandidate]:
         """Template-independent footprints and arrow shapes, ordered by world position."""
         bottom = self.world_bottom(frame)
         if bottom <= _WORLD_SEARCH_TOP:
@@ -683,7 +742,9 @@ class GameVision:
         white[bottom:] = 0
         candidates: list[MatchCandidate] = []
         # Raw borders retain clipped building edges; contrast rejects bright floor-tile fill.
-        for mask in (white, white & _station_outline(frame)):
+        if outline is None:
+            outline = _station_outline(frame)
+        for mask in (white, white & outline):
             connected = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), dtype=np.uint8))
             connected = cv2.dilate(connected, np.ones((3, 3), dtype=np.uint8))
             contours, _ = cv2.findContours(connected, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
@@ -768,7 +829,7 @@ class GameVision:
         return MatchCandidate("stationPosition", 0.0, (left + width // 2, top + height // 2), box)
 
     def station_targets(
-        self, frame: np.ndarray, *, affordable: bool = False,
+        self, frame: np.ndarray, *, affordable: bool = False, outline: np.ndarray | None = None,
     ) -> list[MatchCandidate]:
         """Station click points from footprints or the existing arrow-to-station offset.
         affordable=True keeps only stations showing a red icon: the arrows themselves, and a
@@ -779,22 +840,6 @@ class GameVision:
         bottom = self.world_bottom(frame)
         if bottom <= _WORLD_SEARCH_TOP:
             return []
-        markers = [name for name in config.marker_templates if name in self._loaded]
-        targets: list[MatchCandidate] = []
-        if markers:
-            # Translucent dashed borders keep their local contrast across floor colours.
-            border = _station_outline(frame)
-            border = cv2.cvtColor(cv2.GaussianBlur(border, (3, 3), 0), cv2.COLOR_GRAY2BGR)
-            for built, names in groupby(markers, key=lambda name: name.startswith("stationBuilt")):
-                found = self._matcher.find_candidates_across_templates(
-                    frame if built else border, tuple(names),
-                    _BUILT_STATION_MIN_CONFIDENCE if built else config.marker_threshold,
-                    _STATION_MARKER_MIN_DISTANCE, None,
-                    search_region=BoundingBox(0, _WORLD_SEARCH_TOP, frame.shape[1], bottom),
-                )
-                targets.extend(candidate for candidate in found
-                               if candidate.bounding_box.y_max <= bottom)
-            targets = self._matcher.suppress_overlaps(targets, _STATION_MARKER_NMS_IOU)
         offset_x, offset_y = self._config.red_icon.offset
         margin = self._config.red_icon.fast_min_distance
         region = BoundingBox(-offset_x - margin, _WORLD_SEARCH_TOP - offset_y - margin,
@@ -815,6 +860,25 @@ class GameVision:
                                         for icon in icons)
                   if _WORLD_SEARCH_TOP <= target.center[1] < bottom
                   and 0 <= target.center[0] < frame.shape[1]]
+        if affordable and not arrows:
+            return []
+        markers = [name for name in config.marker_templates if name in self._loaded]
+        targets: list[MatchCandidate] = []
+        if markers:
+            # Translucent dashed borders keep their local contrast across floor colours.
+            if outline is None:
+                outline = _station_outline(frame)
+            border = cv2.cvtColor(cv2.GaussianBlur(outline, (3, 3), 0), cv2.COLOR_GRAY2BGR)
+            for built, names in groupby(markers, key=lambda name: name.startswith("stationBuilt")):
+                found = self._matcher.find_candidates_across_templates(
+                    frame if built else border, tuple(names),
+                    _BUILT_STATION_MIN_CONFIDENCE if built else config.marker_threshold,
+                    _STATION_MARKER_MIN_DISTANCE, None,
+                    search_region=BoundingBox(0, _WORLD_SEARCH_TOP, frame.shape[1], bottom),
+                )
+                targets.extend(candidate for candidate in found
+                               if candidate.bounding_box.y_max <= bottom)
+            targets = self._matcher.suppress_overlaps(targets, _STATION_MARKER_NMS_IOU)
         if affordable:
             targets = [target for target in targets if any(
                 math.dist(target.center, arrow.center) < margin for arrow in arrows)]
@@ -978,6 +1042,7 @@ class GameVision:
             self._config.box.hsv,
             self._config.box.min_matches,
             iou_threshold=self._config.box.nms_iou_threshold,
+            reject_empty_hsv=True,
         )
 
     def find_close_buttons(self, frame: np.ndarray) -> list[MatchCandidate]:
@@ -1087,10 +1152,11 @@ class GameVision:
         hsv_gate: HsvGate | None,
         min_matches: int,
         iou_threshold: float,
-        *, search_region: BoundingBox | None = None,
+        *, search_region: BoundingBox | None = None, reject_empty_hsv: bool = False,
     ) -> list[MatchCandidate]:
         raw = self._matcher.find_candidates_across_templates(
             frame, template_names, threshold, min_distance, hsv_gate, search_region=search_region,
+            reject_empty_hsv=reject_empty_hsv,
         )
         if min_matches > 1:
             return filter_by_template_consensus(raw, min_matches, iou_threshold)

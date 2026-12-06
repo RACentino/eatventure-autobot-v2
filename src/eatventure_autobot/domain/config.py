@@ -371,8 +371,8 @@ class LevelTransitionConfig:
     # fails; giving up early on a slow load forfeits the level's credit.
     confirmation_timeout: float = 24.5
     search_attempts: int = 2
-    # Retry gap for the Open button (2nd attempt, no click before it), so it reads a new frame:
-    # F max 123 - minimum try 26 (capture + new-level match) = 97 -> 0.098.
+    # Minimum pause between Open attempts. The handler also waits out the measured scrcpy
+    # frame gap when the faster Open rejection finishes early.
     search_interval: float = 0.098
     # These dialogs could not be triggered on demand, so their settles use the slowest measured UI
     # transition on this rig (station panel 265 ms; the stats panel 247 and red X 176 are faster).
@@ -389,9 +389,8 @@ class LevelTransitionConfig:
     # redesign's 1000 (which relied on the 9s same-state watchdog as the sole backstop instead) per
     # the decision to follow v1's state-handler flow verbatim, including its pacing.
     unlock_search_attempts: int = 4
-    # Gap between WAIT_FOR_UNLOCK tries and between CONFIRM_RESTAURANT polls, so each read is a new
-    # frame (CONFIRM needs two separate sightings): F max 123 - the cheaper minimum of the two
-    # (CONFIRM poll 36; unlock try 46) = 87 -> 0.088.
+    # Minimum pause between Unlock tries and confirmation polls. The handlers count elapsed
+    # detector work and wait out the frame gap for two separate sightings.
     unlock_search_interval: float = 0.088
     # After an Unlock click (CHECK_UNLOCK's station unlock, WAIT_FOR_UNLOCK's dialog): the slowest
     # measured UI transition, 265 ms -> 0.27 (cannot be timed without spending on an unlock).
@@ -631,11 +630,9 @@ class StrategyConfig:
     # Original 3/3/6/6 sweep, then one directed endpoint pass (up to 6 travel + 2 checks).
     # Stop as soon as the required edge/target is verified; no third oscillation cycle.
     viewport_limit: int = 26
-    # Spacing of the post-scroll stillness samples, of the two pre-hold verify rounds and the
-    # minimum spacing of the three target views. 0.05: two sampler steps (2 x (0.05 + 0.016)) =
-    # 132 ms > F max 123, so two "still" readings in a row are never the same frame twice; the
-    # verify rounds are >= 86 + 50 = 136 ms apart (always a new frame); a target view itself takes
-    # >= 90 ms, so the views get no added wait. Replay result: see ScrollConfig.
+    # Minimum interval for post-scroll stillness samples, pre-hold rounds and target views.
+    # The handlers also time the full two-pair stillness proof and distinct target/control
+    # observations against the measured scrcpy gap, independent of detector speed.
     target_observation_interval: float = 0.05
     # Camera-localization errors (panel did not close, gesture limit, camera did not settle,
     # sweep exhausted, station unobservable) reset the station search in-flow, as a station panel

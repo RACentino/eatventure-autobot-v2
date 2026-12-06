@@ -61,7 +61,9 @@ FLOW_REVISION = (
     "first-station-alternate-v1; no-game-recovery-v1; always-in-flow-reset-v1; "
     "measured-alternation-v1; affordable-alternation-v1; sweep-counts-landed-moves-v1; "
     "nonblocking-hold-device-check-v1; guarded-hold-and-start-v2; template-consensus-v2; "
-    "confirmed-station-reframe-v2"
+    "confirmed-station-reframe-v2; panel-header-pass-v1; waiting-panel-reread-v1; "
+    "verify-reuses-read-v1; stats-close-in-handler-v1; idle-tap-reuses-frame-v1; "
+    "popup-fresh-hold-and-vision-throughput-v1"
 )
 
 
@@ -415,6 +417,7 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
 
             dismissed, observed = self._dismiss_popup()
             if dismissed:
+                self.context.upgrade_read = None  # The next HOLD must verify the post-popup view.
                 return True  # a popup was closed this step; the handler runs on the next one
 
             return self._run_state_handler(observed)
@@ -584,10 +587,12 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
 
     def _click_idle(
         self, exclude: BoundingBox | None = None, *, alternate: bool = False,
+        frame: np.ndarray | None = None,
     ) -> bool:
         """Tap neutral ground to dismiss whatever `exclude` bounds (a station panel). In strategy
         mode: empty floor clear of the panel and of known stations, else beside the panel;
-        alternate=True skips the floor pick (that tap selected another station last time)."""
+        alternate=True skips the floor pick (that tap selected another station last time). `frame`:
+        a full-height read the caller just made with no input since; else one is captured."""
         if self._stop_requested.is_set():
             return False
         if not self._config.strategy.enabled:
@@ -596,7 +601,8 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
             return False
         if exclude is None:
             return True
-        frame = self._vision.capture()
+        if frame is None:
+            frame = self._vision.capture()
         point = None if alternate else self._empty_idle_point(frame, exclude)
         if point is not None and self._is_clickable(point):
             return self._input.click(*point)

@@ -20,7 +20,12 @@ from eatventure_autobot.domain.state import (
     State,
     StationPanel,
 )
-from eatventure_autobot.domain.types import BoundingBox, MatchCandidate, Point, TemplateExplanation
+from eatventure_autobot.domain.types import (
+    BoundingBox,
+    MatchCandidate,
+    MatchResult,
+    Point,
+)
 from eatventure_autobot.runtime._telemetry import frame_thumbnail
 from eatventure_autobot.runtime.progress import ProgressLedger
 from eatventure_autobot.runtime.vision import GameVision, shifted_candidate
@@ -33,6 +38,8 @@ logger = logging.getLogger("eatventure_autobot.runtime.bot")
 # (_verify_upgrade_station). The matcher reports whole-pixel positions, so a settled panel reads 0;
 # 2 only absorbs a single sub-pixel rounding flip.
 _POPUP_STILL_PX = 2.0
+# This rig's longest measured gap between changed scrcpy frames was 123 ms (domain/config.py).
+_NEW_FRAME_INTERVAL = 0.124
 _VIEWPORT_MAX_SETTLE_SAMPLES = 12
 _VIEWPORT_REQUIRED_STILL_SAMPLES = 2
 _VIEWPORT_MAX_PANEL_DISMISSALS = 2
@@ -57,6 +64,18 @@ _DETOUR_SEARCH_SCROLLS = 2
 # turn it was) end the alternation for LAST. It also bounds a station that went MAX unseen, which
 # shows no icon ever again.
 _DETOUR_IDLE_TURNS = 2
+# Candidate search region for the Open button's centre (all 1,174 logged sightings were at
+# (185, 455) or (185, 485)). Diagnostics only for now: the nl_hits tally says whether a later pass
+# may restrict the search to it.
+_OPEN_BUTTON_CENTERS = BoundingBox(60, 360, 311, 581)
+# A waiting panel is re-read in place only while its bounds overlap the stored ones this much: the
+# panel is pinned to its station, so a camera move or a neighbour's panel (~60 px away, IoU ~0.48)
+# fails it.
+_WAITING_PANEL_MIN_IOU = 0.9
+
+
+def _tally(counts: dict[StationPanel, int], panel: StationPanel) -> None:
+    counts[panel] = counts.get(panel, 0) + 1
 
 
 class _ViewportError(ObservationError):
@@ -112,7 +131,11 @@ class _HandlersMixin:
 
         def _click_idle(
             self, exclude: BoundingBox | None = None, *, alternate: bool = False,
+            frame: np.ndarray | None = None,
         ) -> bool:
+            ...
+
+        def _tap_close_button(self, target: MatchCandidate) -> bool:
             ...
 
         def _scrcpy_recovery(self, delay: float) -> bool:
@@ -143,6 +166,18 @@ class _HandlersMixin:
         self._asset_frame = None
         return self._vision.capture(max_y=max_y) if frame is None else frame[:max_y]
 
+    def _find_new_level(self, frame: np.ndarray) -> MatchResult:
+        """The Open-button search every handler uses, tallying where each sighting was."""
+        result = self._vision.find_new_level_button(frame)
+        best = result.best if result.found else None
+        if not isinstance(best, MatchCandidate):  # diagnostics never act on a non-match
+            return result
+        if _OPEN_BUTTON_CENTERS.covers(best.center):
+            self.context.nl_hits_inside += 1
+        else:
+            self.context.nl_hits_outside += 1
+        return result
+
     def _handle_find_red_icons(self) -> State:
         if not self._config.strategy.enabled and not self._click_idle():
             return State.FIND_RED_ICONS
@@ -154,7 +189,7 @@ class _HandlersMixin:
             return State.FIND_RED_ICONS
         # v1 checks the newLevel button against a frame limited to max_search_y, distinct from the
         # full extended_search_y frame used for the red-icon scan below.
-        if self._vision.find_new_level_button(frame[: regions.max_search_y]).found:
+        if self._find_new_level(frame[: regions.max_search_y]).found:
             logger.info("New level button visible during red-icon scan")
             return flow.decide_find_red_icons(
                 self.context, flow.RedIconScanObservation(True, False, ())
@@ -176,7 +211,7 @@ class _HandlersMixin:
             and self._scrcpy_recovery(self._config.scrcpy_recovery.red_icon_delay)
         ):
             frame = self._vision.capture(max_y=regions.extended_search_y)
-            if self._vision.find_new_level_button(frame[: regions.max_search_y]).found:
+            if self._find_new_level(frame[: regions.max_search_y]).found:
                 return flow.decide_find_red_icons(
                     self.context, flow.RedIconScanObservation(True, False, ())
                 )
@@ -217,25 +252,37 @@ class _HandlersMixin:
     def _handle_check_unlock(self) -> State:
         if not self._sleep(self._config.scrcpy_recovery.action_settle_delay):
             return State.CHECK_UNLOCK
-        frame = self._vision.capture(max_y=self._config.capture_regions.max_search_y)
+        return self._check_unlock_on(
+            self._vision.capture(max_y=self._config.capture_regions.max_search_y)
+        )
+
+    def _check_unlock_on(self, frame: np.ndarray, panel: StationPanel | None = None) -> State:
+        """CHECK_UNLOCK's read of a settled station panel: the one a tap just opened, or a waiting
+        panel re-read in place (_reread_waiting_panel, which passes the verdict it already has)."""
+        observed_at = self._clock()
+        context = self.context
+        context.waiting_panel = None
         region = None
         if self._config.strategy.enabled:
-            panel = self._observe_strategy_panel(frame)
-            if (self.context.gameplay_phase == GameplayPhase.ALTERNATE
-                    and panel != StationPanel.UNKNOWN and self.context.state_attempt == 1):
+            panel = self._observe_strategy_panel(frame, panel)
+            _tally(context.panel_reads, panel)
+            if (context.gameplay_phase == GameplayPhase.ALTERNATE
+                    and panel != StationPanel.UNKNOWN and context.state_attempt == 1):
                 # A visit: the panel opened, not an ignored tap.
-                flow.count_detour_visit(self.context, self._clock())
+                flow.count_detour_visit(context, self._clock())
             if panel in (StationPanel.MAX, StationPanel.UNKNOWN):
                 return State.UPGRADE_STATS
-            if panel == StationPanel.LOCKED:
-                self.context.stats_from_find = True
-                return State.UPGRADE_STATS
             region = self._vision.station_panel_bounds(frame)
+            if panel == StationPanel.LOCKED:
+                self._keep_waiting_panel(region)
+                context.stats_from_find = True
+                return State.UPGRADE_STATS
         result = (self._vision.find_unlock_button(frame, search_region=region)
                   if self._config.strategy.enabled else self._vision.find_unlock_button(frame))
         if result.best is None and region is not None:
             position = self._clickable_upgrade(frame, self._config.thresholds.upgrade_station)
             if position is not None:
+                context.upgrade_read = (position, observed_at, context.viewport)
                 return flow.decide_search_upgrade_station(
                     self.context,
                     self._config.upgrade_station,
@@ -246,6 +293,7 @@ class _HandlersMixin:
         clicked = self._input.click(*result.best.center)
         if clicked:
             self.context.check_unlock_clicks += 1
+            self.context.unlock_tapped = True
             self._sleep(self._config.level_transition.unlock_settle_delay)
         return flow.decide_check_unlock(True, clicked)
 
@@ -258,13 +306,19 @@ class _HandlersMixin:
         frame = self._capture_first_asset_frame(
             self._config.capture_regions.upgrade_station_search_y
         )
+        observed_at = self._clock()
         if self._config.strategy.enabled:
             panel = self._observe_strategy_panel(frame)
+            if self.context.unlock_tapped:
+                self.context.unlock_tapped = False
+                _tally(self.context.post_unlock_reads, panel)
             if panel != StationPanel.AFFORDABLE:
                 self.context.stats_from_find = True
                 return State.UPGRADE_STATS
         position = self._clickable_upgrade(frame, threshold)
         found = position is not None
+        if position is not None and self._config.strategy.enabled:
+            self.context.upgrade_read = (position, observed_at, self.context.viewport)
         # Verified v1: no scrcpy-recovery delay in the search itself (only the hold monitor has
         # one), and no sleep before giving up on the last attempt.
         if not found and attempt < station.search_attempts:
@@ -316,6 +370,7 @@ class _HandlersMixin:
                 return State.SEARCH_UPGRADE_STATION
             return State.FIND_RED_ICONS
         panel_region = None
+        frame: np.ndarray | None = None  # the post-hold read, reused by the idle tap
         if held:
             self._record_hold(time.monotonic() - hold_started)
             if self._config.strategy.enabled:
@@ -324,7 +379,7 @@ class _HandlersMixin:
                 panel_region = self._vision.station_panel_bounds(frame)
         post_ok = (
             held
-            and self._click_idle(panel_region)
+            and self._click_idle(panel_region, frame=frame)
             and self._sleep(self._config.flow_timing.state_delay)
         )
         return flow.decide_hold_upgrade_station(
@@ -333,8 +388,12 @@ class _HandlersMixin:
             flow.UpgradeHoldObservation(True, True, held, post_ok, verified_position=target),
         )
 
-    def _observe_strategy_panel(self, frame: np.ndarray) -> StationPanel:
-        panel = self._vision.station_panel(frame)
+    def _observe_strategy_panel(
+        self, frame: np.ndarray, panel: StationPanel | None = None,
+    ) -> StationPanel:
+        """Book a panel verdict (read now, or `panel` if this frame was already read)."""
+        if panel is None:
+            panel = self._vision.station_panel(frame)
         context = self.context
         context.strategy_unknown_panels = (
             context.strategy_unknown_panels + 1 if panel == StationPanel.UNKNOWN else 0
@@ -354,10 +413,15 @@ class _HandlersMixin:
                         role.name.lower())
         return panel
 
+    def _wait_for_next_frame(
+        self, observed_at: float, pause: float = 0.0, *, interval: float = 0.0,
+    ) -> bool:
+        """Keep the calibrated pause and count detector work toward a distinct-frame interval."""
+        remaining = max(_NEW_FRAME_INTERVAL, interval) - (self._clock() - observed_at)
+        return self._sleep(max(pause, remaining))
+
     def _verify_upgrade_station_round(self) -> tuple[Point, float] | None:
-        """One full verify_search_attempts retry loop: base threshold on the first attempt,
-        relaxed threshold afterward. Used for the single verification round in
-        _verify_upgrade_station."""
+        """Return the verified control and capture time of the successful attempt."""
         station = self._config.upgrade_station
         base = self._config.thresholds.upgrade_station
         relaxed = base - station.threshold_relaxation
@@ -367,34 +431,39 @@ class _HandlersMixin:
             frame = self._vision.capture(
                 max_y=self._config.capture_regions.upgrade_station_search_y
             )
+            observed_at = self._clock()
             result = self._vision.find_upgrade_station(frame, threshold)
             if result.best is not None and self._is_clickable(result.best.center):
-                return result.best.center, relaxed
+                return result.best.center, observed_at
             # v1 doesn't sleep before giving up on the last attempt.
             if attempt < attempts - 1 and not self._sleep(station.verify_search_interval):
                 return None
         return None
 
     def _verify_upgrade_station(self) -> tuple[Point, float] | None:
-        """Two fresh checks before holding. Candidate checks cannot spend the available cash;
-        legacy mode retains its priming click between rounds."""
+        """Two checks before holding, spaced by target_observation_interval. Candidate checks
+        cannot spend the available cash; legacy mode retains its priming click between rounds. In
+        strategy mode the first check is the read CHECK_UNLOCK / SEARCH just made of the same point
+        in the same view, when there is one (only the second is taken fresh)."""
         station = self._config.upgrade_station
+        prior = self._prior_upgrade_read()
         if not self._sleep(station.verify_settle_delay):
             return None
 
-        first = self._verify_upgrade_station_round()
+        first = self._verify_upgrade_station_round() if prior is None else prior
         if first is None:
             logger.info("Upgrade station was not visible during verification")
             return None
 
-        target, _ = first
+        target, observed_at = first
         candidate = self._config.strategy.enabled
         if not candidate and not self._input.precise_click(*target):
             logger.info("Upgrade station verification click failed at (%s, %s)", *target)
             return None
         interval = (self._config.strategy.target_observation_interval if candidate
                     else station.verify_settle_delay)
-        if not self._sleep(interval):
+        if not self._wait_for_next_frame(observed_at, interval if prior is None else 0.0,
+                                         interval=interval):
             return None
 
         second = self._verify_upgrade_station_round()
@@ -404,7 +473,18 @@ class _HandlersMixin:
         if candidate and math.dist(target, second[0]) > _POPUP_STILL_PX:
             logger.info("Upgrade control moved between verification frames; retrying")
             return None
-        return second
+        return second[0], self._config.thresholds.upgrade_station - station.threshold_relaxation
+
+    def _prior_upgrade_read(self) -> tuple[Point, float] | None:
+        """The control's last CHECK_UNLOCK / SEARCH read (consumed here), when it is of the point
+        about to be held, in the same view, in strategy mode: (point, monotonic read time)."""
+        read, self.context.upgrade_read = self.context.upgrade_read, None
+        if read is None or not self._config.strategy.enabled:
+            return None
+        point, read_at, viewport = read
+        if viewport != self.context.viewport or point != self.context.upgrade_station_pos:
+            return None
+        return point, read_at
 
     def _station_seen_near(
         self, frame: np.ndarray, threshold: float, position: Point,
@@ -502,9 +582,7 @@ class _HandlersMixin:
         if not self._click_idle():
             return State.OPEN_BOXES
         frame = self._capture_first_asset_frame(self._config.capture_regions.extended_search_y)
-        if self._vision.find_new_level_button(
-            frame[: self._config.capture_regions.max_search_y]
-        ).found:
+        if self._find_new_level(frame[: self._config.capture_regions.max_search_y]).found:
             return flow.decide_upgrade_stats(
                 self.context, flow.StatsIconObservation(True, False, from_find)
             )
@@ -538,12 +616,26 @@ class _HandlersMixin:
                 stop_when=self._stats_burst_stop(),
             ):
                 self.context.stats_burst_ms.append(round(1000 * (self._clock() - burst_started)))
-                self._click_idle()
+                self._close_stats_panel()
             else:
                 logger.warning("Stats upgrade spam-click failed at %s", targets.stats_upgrade_pos)
         return flow.decide_upgrade_stats(
             self.context, flow.StatsIconObservation(False, True, from_find)
         )
+
+    def _close_stats_panel(self) -> None:
+        """After a burst. Legacy: the idle tap. Strategy mode: tap the stats panel's own X when it
+        is where the open panel shows it (stats_upgrade_close_pos, as stats_panel_ready checks),
+        instead of leaving the panel to the next step's red-X pre-check; any other X is still that
+        pre-check's to judge."""
+        if not self._config.strategy.enabled:
+            self._click_idle()
+            return
+        close_point = self._config.click_targets.stats_upgrade_close_pos
+        target = next((button for button in self._vision.find_close_buttons(self._vision.capture())
+                       if button.center == close_point), None)
+        if target is not None:
+            self._tap_close_button(target)
 
     def _stats_burst_stop(self) -> Callable[[], bool] | None:
         """The burst's early stop (StatsUpgradeConfig.early_stop): at most one partial capture per
@@ -594,7 +686,7 @@ class _HandlersMixin:
         frame = self._capture_first_asset_frame(box_search_y)
         self._record_box_scan()
         self._update_box_scan_thumbnail(frame)
-        new_level = self._vision.find_new_level_button(frame).found
+        new_level = self._find_new_level(frame).found
         if new_level:
             logger.info("New level found while opening boxes")
         elif (renovation := self._candidate_renovation_footer(frame)) is not None:
@@ -605,7 +697,7 @@ class _HandlersMixin:
         if (not new_level and not boxes and self._config.scrcpy_recovery.box_rescan
                 and self._scrcpy_recovery(self._config.scrcpy_recovery.box_delay)):
             frame = self._vision.capture(max_y=box_search_y)
-            new_level = self._vision.find_new_level_button(frame).found
+            new_level = self._find_new_level(frame).found
             if not new_level:
                 if (renovation := self._candidate_renovation_footer(frame)) is not None:
                     return renovation
@@ -816,13 +908,14 @@ class _HandlersMixin:
         # Preserve the visible dialog. Focus and forbidden-zone checks remain in the input layer.
         # v1 captures at max_search_y for this state's search loop, not extended_search_y.
         frame = self._vision.capture(max_y=self._config.capture_regions.max_search_y)
-        result = self._vision.find_new_level_button(frame)
+        observed_at = self._clock()
+        result = self._find_new_level(frame)
         # No forbidden-zone pre-gate: like v1, a forbidden match is handed to click(), which
         # rejects it, and the failed click routes to CHECK_NEW_LEVEL.
         if result.best is None:
             # v1 doesn't sleep before giving up on the last attempt.
             if attempt < level.search_attempts:
-                self._sleep(level.search_interval)
+                self._wait_for_next_frame(observed_at, level.search_interval)
             return flow.decide_transition_level(
                 self.context, level, flow.TransitionLevelObservation(False, attempt, None)
             )
@@ -854,17 +947,15 @@ class _HandlersMixin:
         # v1 captures the full window height here (no max_y limit) — distinct from CHECK_UNLOCK,
         # which uses the same "unlock" template against a max_search_y-limited frame.
         frame = self._vision.capture()
-        result = self._vision.find_unlock_button(frame)
-        if result.best is None or not self._is_clickable(result.best.center):
-            # The gate found nothing. Whether that is a greyed-out button (a raw match just under
-            # the gate, so more tries cannot help) decides if the retries are worth their ~1.3 s.
-            # One match only: it also feeds the miss line below.
-            seen = None
-            if result.best is None and level.greyed_unlock_early_out:
-                seen = self._vision.unlock_near_miss(frame)
-            greyed = seen is not None and seen.confidence >= level.greyed_unlock_min_conf
+        observed_at = self._clock()
+        best = self._vision.find_unlock_button(frame, raw=True).best
+        threshold = self._config.thresholds.unlock
+        if best is None or best.confidence < threshold or not self._is_clickable(best.center):
+            # An above-threshold match in a forbidden zone still takes the ordinary retries.
+            greyed = (level.greyed_unlock_early_out and best is not None
+                      and level.greyed_unlock_min_conf <= best.confidence < threshold)
             if not greyed:
-                self._sleep(level.unlock_search_interval)
+                self._wait_for_next_frame(observed_at, level.unlock_search_interval)
             cut_short = greyed and self.context.wait_for_unlock_attempts + 1 < (
                 level.unlock_search_attempts
             )
@@ -873,13 +964,13 @@ class _HandlersMixin:
             )
             if missed != State.WAIT_FOR_UNLOCK:  # attempts exhausted: back to the economy loop
                 self.context.nl_greyed_exits += int(cut_short)
-                self._note_unlock_miss(frame, seen)
+                self._note_unlock_miss(best)
                 self._end_unlock_sequence(completed=False)
             return (State.OPEN_BOXES
                     if missed == State.FIND_RED_ICONS and self.context.strategy_fresh_entry
                     else missed)
 
-        clicked = self._input.click(*result.best.center)
+        clicked = self._input.click(*best.center)
         next_state = flow.decide_wait_for_unlock(
             self.context, level, flow.WaitForUnlockObservation(True, clicked)
         )
@@ -887,7 +978,7 @@ class _HandlersMixin:
             self._sleep(level.unlock_settle_delay)
         if next_state != State.WAIT_FOR_UNLOCK:
             if not clicked:
-                self._note_unlock_miss(frame)
+                self._note_unlock_miss(best)
             self._end_unlock_sequence(completed=False)
         return (State.OPEN_BOXES
                 if next_state == State.FIND_RED_ICONS and self.context.strategy_fresh_entry
@@ -909,6 +1000,7 @@ class _HandlersMixin:
 
     def _handle_confirm_restaurant(self) -> State:
         frame = self._vision.capture()
+        observed_at = self._clock()
         if self._progress is not None:
             self._progress.checkpoint(boost=self._vision.boost_level(frame))
         city = self._handle_city_arrival(frame)
@@ -930,7 +1022,7 @@ class _HandlersMixin:
                 self._progress.cancel_transition()
             self._end_unlock_sequence(completed=False)
             return State.FIND_RED_ICONS
-        self._sleep(self._config.level_transition.unlock_search_interval)
+        self._wait_for_next_frame(observed_at, self._config.level_transition.unlock_search_interval)
         return State.CONFIRM_RESTAURANT
 
     def _strategy_scroll(self, direction: int) -> bool | None:
@@ -956,9 +1048,11 @@ class _HandlersMixin:
         interval = self._config.strategy.target_observation_interval
         # Use the mandatory pause to separate the first pair of camera observations.
         settled = self._vision.capture() if scroll.interval_pause >= interval else None
+        older_at = self._clock()
         if not self._sleep(scroll.interval_pause):
             return None
         previous = self._vision.capture()
+        previous_at = self._clock()
         still_samples = int(settled is not None and
                             self._vision.viewport_still(settled, previous) is True)
         samples = max(
@@ -966,16 +1060,22 @@ class _HandlersMixin:
             math.ceil(_VIEWPORT_MAX_SETTLE_SAMPLES * scroll.post_scroll_settle / interval),
         )
         for _ in range(samples):
-            if not self._sleep(interval):
+            # Two consecutive still pairs must span a complete scrcpy frame gap.
+            waited = (self._wait_for_next_frame(older_at, interval) if still_samples
+                      else self._sleep(interval))
+            if not waited:
                 return None
             current = self._vision.capture()
+            older_at, previous_at = previous_at, self._clock()
             still_samples = (still_samples + 1
                              if self._vision.viewport_still(previous, current) is True else 0)
             if still_samples >= _VIEWPORT_REQUIRED_STILL_SAMPLES:
                 # Finish the ordinary asset cycle before another camera gesture.
                 self.context.stats_from_find = True
                 self.context.scan_boxes_after_scroll = True
-                return self._vision.viewport_still(before, current) is not True
+                moved = self._vision.viewport_still(before, current) is not True
+                self.context.still_gestures += int(not moved)
+                return moved
             previous = current
         raise _ViewportError("Station viewport did not settle; recalibrate scroll pauses")
 
@@ -1009,15 +1109,15 @@ class _HandlersMixin:
         raise _ViewportError("Station search exhausted the configured down/up sweep")
 
     def _strategy_targets(self, frame: np.ndarray) -> list[MatchCandidate]:
-        # ALTERNATE taps only stations that show a red icon (owner rule).
-        found = (self._vision.station_targets(frame, affordable=True)
-                 if self.context.gameplay_phase == GameplayPhase.ALTERNATE
-                 else self._vision.station_targets(frame))
+        phase = self.context.gameplay_phase
+        if phase in (GameplayPhase.FIRST, GameplayPhase.LAST):
+            found, positional = self._vision.station_target_groups(frame)
+        else:
+            found = self._vision.station_targets(frame, affordable=phase == GameplayPhase.ALTERNATE)
+            positional = []
         targets = [target for target in found if self._is_clickable(target.center)]
-        if self.context.gameplay_phase not in (GameplayPhase.FIRST, GameplayPhase.LAST):
-            return targets
-        for target in self._vision.positional_station_targets(frame):
-            protected_last = (self.context.gameplay_phase == GameplayPhase.LAST
+        for target in positional:
+            protected_last = (phase == GameplayPhase.LAST
                               and any(zone.contains(*target.center) for zone in
                                       self._config.forbidden_zones.event_zone_options.values()))
             if (self._is_clickable(target.center) or protected_last) and not any(
@@ -1039,12 +1139,13 @@ class _HandlersMixin:
             persistent = (
                 previous_panel is not None and previous_panel.iou(panel) >= _VIEWPORT_SAME_PANEL_IOU
             )
-            if not self._click_idle(panel, alternate=persistent):
+            if not self._click_idle(panel, alternate=persistent, frame=frame):
                 if (self.context.state_attempt >= self._config.upgrade_station.search_attempts
                         and not self._stop_requested.is_set()
                         and self._input.is_target_foreground()):
                     raise ObservationError("No safe dismissal input before viewport localization")
                 return None
+            self.context.dismissals += 1
             if not self._sleep(self._config.scrcpy_recovery.action_settle_delay):
                 return None
             previous_panel = panel
@@ -1053,11 +1154,15 @@ class _HandlersMixin:
                 if not self._sleep(self._config.scrcpy_recovery.action_settle_delay):
                     return None
                 frame = self._vision.capture()
+                if self._vision.station_panel(frame) != StationPanel.UNKNOWN:
+                    self.context.dismiss_reopens += 1
         if self._vision.station_panel(frame) != StationPanel.UNKNOWN:
             raise _ViewportError("Station panel did not close before viewport localization")
         return frame
 
-    def _reuse_station_anchor(self, frame: np.ndarray, anchor: Point) -> State:
+    def _reuse_station_anchor(
+        self, frame: np.ndarray, anchor: Point, targets: list[MatchCandidate] | None = None,
+    ) -> State:
         context = self.context
         reference = self._strategy_target_frame
         still = self._vision.viewport_still(reference, frame) if reference is not None else None
@@ -1069,8 +1174,10 @@ class _HandlersMixin:
         # ALTERNATE keeps its re-measured point: a near target above the panel room is not
         # snapped to, since reaching it would take a room scroll.
         alternating = context.gameplay_phase == GameplayPhase.ALTERNATE
+        if targets is None:
+            targets = self._strategy_targets(frame)
         current_target = next(
-            (target for target in self._strategy_targets(frame)
+            (target for target in targets
              if math.dist(target.center, anchor) < tolerance
              and not (alternating and target.center[1] < _MIN_STATION_TARGET_Y)),
             None,
@@ -1151,9 +1258,9 @@ class _HandlersMixin:
         # Two of three views reject transient effects while allowing one occluded observation.
         fresh = frame
         for _ in range(2):
-            remaining = self._config.strategy.target_observation_interval - (
-                self._clock() - observed_at)
-            if not self._sleep(max(0.0, remaining)):
+            if not self._wait_for_next_frame(
+                observed_at, interval=self._config.strategy.target_observation_interval,
+            ):
                 return None
             fresh = self._vision.capture()
             observed_at = self._clock()
@@ -1184,7 +1291,45 @@ class _HandlersMixin:
                         return fresh, confirmed
         return fresh, flow.confirmed_station_targets(views, self._config.red_icon.fast_min_distance)
 
+    def _keep_waiting_panel(self, bounds: BoundingBox | None) -> None:
+        """A LOCKED read on the tracked station: leave its panel open for FIND to re-read."""
+        context = self.context
+        if (bounds is not None and context.strategy_anchor is not None
+                and context.target_viewport == context.viewport):
+            context.waiting_panel = (context.strategy_anchor, context.viewport, bounds)
+
+    def _reread_waiting_panel(self, frame: np.ndarray) -> State | None:
+        """The tracked station's panel was left open on a LOCKED (grey) read: read it again where
+        it is, as CHECK_UNLOCK does after a tap, instead of dismissing it and tapping the station
+        again (owner ruling 2026-12-06). None: take the usual dismiss-and-tap path."""
+        context = self.context
+        waiting, context.waiting_panel = context.waiting_panel, None
+        if waiting is None or not self._waiting_panel_current(waiting[0], waiting[1]):
+            return None
+        view = frame[: self._config.capture_regions.max_search_y]  # CHECK_UNLOCK's frame height
+        bounds = self._vision.station_panel_bounds(view)
+        if bounds is None or bounds.iou(waiting[2]) < _WAITING_PANEL_MIN_IOU:
+            return None
+        panel = self._vision.station_panel(view)
+        if panel == StationPanel.UNKNOWN:
+            return None
+        context.rereads += 1
+        return self._check_unlock_on(view, panel)
+
+    def _waiting_panel_current(self, anchor: Point, viewport: int) -> bool:
+        """Still the same tracked station and view, outside ALTERNATE (its own turn rules gate
+        every tap), and the first station's time limit not due (that must still start the
+        detour)."""
+        context = self.context
+        return (context.gameplay_phase != GameplayPhase.ALTERNATE
+                and anchor == context.strategy_anchor
+                and viewport == context.viewport == context.target_viewport
+                and not flow.detour_due(context, self._clock(),
+                                        self._config.strategy.first_station_timeout_seconds))
+
     def _strategy_locate(self, frame: np.ndarray) -> State:
+        if (reread := self._reread_waiting_panel(frame)) is not None:
+            return reread
         ready_frame = self._dismiss_station_panel(frame)
         if ready_frame is None:
             return State.FIND_RED_ICONS
@@ -1254,16 +1399,17 @@ class _HandlersMixin:
         if (context.gameplay_phase == GameplayPhase.ALTERNATE
                 and (switched := self._steady_detour(ready_frame)) is not None):
             return switched
-        tracked = (context.strategy_anchor is not None
-                   and context.target_viewport == context.viewport and bool(context.red_icons))
-        if (tracked and context.gameplay_phase == GameplayPhase.ALTERNATE
-                and (gated := self._gate_detour_tap(ready_frame)) is not None):
+        anchor = context.strategy_anchor
+        if anchor is None or context.target_viewport != context.viewport or not context.red_icons:
+            return None
+        if context.gameplay_phase != GameplayPhase.ALTERNATE:
+            return self._reuse_station_anchor(ready_frame, anchor)
+        targets = self._strategy_targets(ready_frame)
+        if (gated := self._gate_detour_tap(ready_frame, targets)) is not None:
             return gated
-        # Read again: the tap gate can drop the lock to re-pick the second station.
-        if (context.strategy_anchor is not None and context.target_viewport == context.viewport
-                and context.red_icons):
-            return self._reuse_station_anchor(ready_frame, context.strategy_anchor)
-        return None
+        if context.strategy_anchor is None:
+            return None  # The second station lost its arrow; re-pick it from fresh observations.
+        return self._reuse_station_anchor(ready_frame, anchor, targets)
 
     def _lock_station_target(self, target: MatchCandidate, frame: np.ndarray) -> State:
         context = self.context
@@ -1462,20 +1608,14 @@ class _HandlersMixin:
         context.detour_waiting = False
         return target
 
-    def _red_icon_on(self, frame: np.ndarray, point: Point) -> bool:
-        """Whether the station at `point` shows a red icon now: an affordable station target
-        (ALTERNATE asks vision for those only) within the usual station tolerance."""
-        tolerance = self._config.red_icon.fast_min_distance
-        return any(math.dist(target.center, point) < tolerance
-                   for target in self._strategy_targets(frame))
-
-    def _gate_detour_tap(self, frame: np.ndarray) -> State | None:
+    def _gate_detour_tap(self, frame: np.ndarray, targets: list[MatchCandidate]) -> State | None:
         """In ALTERNATE a locked station is tapped only while it shows a red icon. None: tap it
         (the reuse branch runs), or re-pick the second station from this view; otherwise the
         state that waits on the first station."""
         context = self.context
         anchor = context.strategy_anchor
-        if anchor is not None and self._red_icon_on(frame, anchor):
+        tolerance = self._config.red_icon.fast_min_distance
+        if anchor is not None and any(math.dist(t.center, anchor) < tolerance for t in targets):
             context.detour_waiting = False
             return None
         if context.detour_role == DetourRole.FIRST:
@@ -1571,15 +1711,11 @@ class _HandlersMixin:
         if completed:
             context.nl_done[route] = context.nl_done.get(route, 0) + 1
 
-    def _note_unlock_miss(
-        self, frame: np.ndarray, best: TemplateExplanation | None = None
-    ) -> None:
+    def _note_unlock_miss(self, best: MatchCandidate | None) -> None:
         self.context.nl_unlock_miss += 1
         # best_conf = the raw best `unlock` match, threshold not applied: low = nothing like the
         # button on screen, 0.85-0.90 = the button there but greyed out (cash or a requirement is
         # short). via = the way in (footer badge or Open button). Diagnostics only.
-        if best is None:
-            best = self._vision.unlock_near_miss(frame)
         logger.info(
             "New level: unlock button not found (miss %d, levels=%d, best_conf=%s) via=%s",
             self.context.nl_unlock_miss,

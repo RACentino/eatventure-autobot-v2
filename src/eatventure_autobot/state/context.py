@@ -7,8 +7,8 @@ via reset_run)."""
 from collections import deque
 from dataclasses import dataclass, field
 
-from eatventure_autobot.domain.state import DetourRole, GameplayPhase, NewLevelRoute
-from eatventure_autobot.domain.types import MatchCandidate, Point
+from eatventure_autobot.domain.state import DetourRole, GameplayPhase, NewLevelRoute, StationPanel
+from eatventure_autobot.domain.types import BoundingBox, MatchCandidate, Point
 
 # Verified from both repos' red-icon priority bookkeeping: remember at most 24 productive rows,
 # treat rows within 12px as the same row when recording, and within 50px as "near" when ranking.
@@ -159,6 +159,31 @@ class FlowContext:
     close_clicks: int = 0
     close_suppressed: int = 0
     close_positions: dict[Point, int] = field(default_factory=dict)  # taps per X position
+    # Speed-pass diagnostics (metrics line only), the data behind the next timing decisions.
+    # panel_reads: CHECK_UNLOCK verdicts, the mix behind station taps that never become a hold.
+    # post_unlock_reads: SEARCH's verdict right after an unlock tap (unlock_tapped bridges the two
+    # states): what a shorter unlock_settle_delay would have seen. max_forgotten: MAX positions
+    # dropped by invalidate_viewport. dismissals / dismiss_reopens: panel dismissal taps, and those
+    # where a panel was open again after the second settle (what dropping that settle would miss).
+    # nl_hits_*: Open-button sightings inside / outside _OPEN_BUTTON_CENTERS (the deferred search
+    # region). still_gestures: station scroll gestures that did not move the camera.
+    panel_reads: dict[StationPanel, int] = field(default_factory=dict)
+    post_unlock_reads: dict[StationPanel, int] = field(default_factory=dict)
+    unlock_tapped: bool = False
+    max_forgotten: int = 0
+    dismissals: int = 0
+    dismiss_reopens: int = 0
+    nl_hits_inside: int = 0
+    nl_hits_outside: int = 0
+    still_gestures: int = 0
+    # A tracked station whose panel read LOCKED (grey: waiting for income) and was left open:
+    # (anchor, viewport, panel bounds). FIND re-reads that panel in place instead of dismissing it
+    # and tapping the station again (owner ruling 2026-12-06); rereads counts those re-reads.
+    waiting_panel: tuple[Point, int, BoundingBox] | None = None
+    rereads: int = 0
+    # The upgrade control as CHECK_UNLOCK / SEARCH read it right before HOLD: (point, monotonic time
+    # of the read, viewport). HOLD takes it as its first verification round.
+    upgrade_read: tuple[Point, float, int] | None = None
 
     oscillation_cycle_index: int = 1
     oscillation_leg_direction: int = 1
@@ -204,6 +229,7 @@ class FlowContext:
         self.target_viewport = None
         self.strategy_anchor = None
         self.red_icons.clear()
+        self.max_forgotten += len(self.maxed_positions)
         self.maxed_positions.clear()
         self.upgrade_station_pos = None
         self.successful_red_icon_rows.clear()
@@ -242,6 +268,8 @@ class FlowContext:
         self.strategy_fresh_entry = 0
         self.idle_scrolls = 0
         self.state_attempt = 1
+        self.waiting_panel = None
+        self.upgrade_read = None
 
     def advance_oscillation(self, increment_step: int, max_cycles: int) -> None:
         """Verified transcription of _advance_oscillation_progress(): each cycle walks a growing

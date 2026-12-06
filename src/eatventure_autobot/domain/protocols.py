@@ -100,6 +100,11 @@ class TemplateMatcher(Protocol):
         """Return (width, height) when the backend can report the loaded template size."""
         ...
 
+    def register_visible_crop(self, template_name: str) -> tuple[str, Point, tuple[int, int]]:
+        """Register the loaded template cut to its visible pixels; return the new template's
+        name, the cut's top-left inside the original, and the cut's (width, height)."""
+        ...
+
     def find_template(
         self,
         frame: np.ndarray,
@@ -107,6 +112,7 @@ class TemplateMatcher(Protocol):
         threshold: float,
         hsv_gate: HsvGate | None = None,
         search_region: BoundingBox | None = None,
+        *, reject_by_red: bool = False,
     ) -> MatchResult: ...
 
     def explain_template(
@@ -133,6 +139,7 @@ class TemplateMatcher(Protocol):
         hsv_gate: HsvGate | None,
         *,
         search_region: BoundingBox | None = None,
+        reject_empty_hsv: bool = False,
     ) -> list[MatchCandidate]: ...
 
     def suppress_overlaps(
