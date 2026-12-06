@@ -167,7 +167,7 @@ class _TelemetryMixin:
             "post_scroll_boxes=%d check_unlock_clicks=%d box_gap_ms=%s nl_greyed_exits=%d "
             "nl_routes=%s "
             "panels=%s post_unlock=%s rereads=%d max_forgotten=%d dismissals=%d dismiss_reopens=%d "
-            "nl_hits=in:%d,out:%d still_gestures=%d "
+            "nl_hits=in:%d,out:%d still_gestures=%d game_launches=%d "
             "calls=%s | %s",
             self._config_fingerprint,
             total,
@@ -210,6 +210,7 @@ class _TelemetryMixin:
             context.nl_hits_inside,
             context.nl_hits_outside,
             context.still_gestures,
+            context.game_launches,
             ",".join(f"{state.name}:{count}" for state, count in self._state_calls.items() if count)
             or "-",
             shares or "-",

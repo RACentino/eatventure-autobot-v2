@@ -111,6 +111,7 @@ class FlowContext:
     box_zone_skips: int = 0
     box_click_fails: int = 0
     box_floods: int = 0  # scans skipped for matching more boxes than BoxDetectionConfig allows
+    game_launches: int = 0  # crash recovery launches (EatventureBot._recover_game)
     # No-work loop FIND -> UPGRADE_STATS -> OPEN -> SCROLL -> OPEN -> FIND. Both flags live for ONE
     # step: FIND sets stats_from_find (so a stats miss goes to OPEN, not SCROLL as after a hold),
     # a landed scroll sets scan_boxes_after_scroll (so that OPEN pass hands back to FIND instead of

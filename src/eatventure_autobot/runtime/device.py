@@ -1,6 +1,6 @@
-"""The selected phone over adb: device selection, scrcpy mirror binding at startup and a log-only
-Android focus check. The runner is injectable so tests never touch a phone; the real one runs adb
-without a shell, with a timeout, and never raises."""
+"""The selected phone over adb: device selection, scrcpy mirror binding at startup, the Android
+focus check and the game launch the crash recovery uses. The runner is injectable so tests never
+touch a phone; the real one runs adb without a shell, with a timeout, and never raises."""
 
 import logging
 import re
@@ -78,7 +78,7 @@ class DeviceLink:
         self._mirror_identity: DeviceIdentity | None = None
         self._external_mirror_pid: int | None = None
         self._external_mirror_identity: DeviceIdentity | None = None
-        self._focus_state: str | None = None  # last logged log_focus() verdict
+        self._focus_state: str | None = None  # last logged check_focus() verdict
 
     def mirror_bound(self) -> bool:
         if self._external_mirror_pid is not None:
@@ -203,15 +203,16 @@ class DeviceLink:
         return [self._config.adb_path, "-s", self.serial, *args]
 
     def detect_package(self) -> bool:
-        """Pick the one installed package matching package_hint, for the focus log. Ambiguity
-        turns the focus log off rather than guess."""
+        """Pick the one installed package matching package_hint, for the focus check and the game
+        launch. Ambiguity turns both off rather than guess."""
         if self.serial is None and not self.select_device():
             return False
         code, output = self._run(self._adb("shell", "pm", "list", "packages"),
                                  self._config.command_timeout)
         if code != 0:
             logger.error(
-                "Android focus log off: 'adb shell pm list packages' failed: %s",
+                "Android focus check and crash recovery off: "
+                "'adb shell pm list packages' failed: %s",
                 output.strip(),
             )
             return False
@@ -225,25 +226,29 @@ class DeviceLink:
         )
         if len(found) != 1:
             logger.error(
-                "Android focus log off: %d packages match '%s': %s",
+                "Android focus check and crash recovery off: %d packages match '%s': %s",
                 len(found),
                 self._config.package_hint,
                 ", ".join(found) or "none",
             )
             return False
         if not _PACKAGE_NAME.fullmatch(found[0]):
-            logger.error("Android focus log off: %r is not a valid Android package name", found[0])
+            logger.error("Android focus check and crash recovery off: %r is not a valid Android "
+                         "package name", found[0])
             return False
         self.package = found[0]
-        logger.info("Android focus log armed for package %s", self.package)
+        logger.info("Android focus check armed for package %s", self.package)
         return True
 
-    def log_focus(self) -> None:
-        """Log-only: one INFO line whenever Android's answer to "is the game in front?" changes,
-        with every mCurrentFocus line as evidence. It never stops or pauses anything: on
-        2026-12-02 both "game left the foreground" stops were false alarms, the game on screen."""
+    def check_focus(self) -> bool | None:
+        """Android's answer to "is the game in front?": True or False, None when adb failed or no
+        package is known. One INFO line whenever the answer changes, with every mCurrentFocus line
+        as evidence. Nothing acts on one False: the crash recovery (EatventureBot._recover_game)
+        needs game_away_seconds of them and a fresh re-check. On 2026-12-02 two instant "game left
+        the foreground" stops were false alarms, from the exactly-one-line verdict fixed below.
+        Called by the poll thread and the bot thread; a race costs at most a repeated log line."""
         if self.package is None or self.serial is None:
-            return
+            return None
         code, output = self._run(self._adb("shell", "dumpsys", "window", "displays"),
                                  self._config.command_timeout)
         # Older display dumps omit this field.
@@ -253,8 +258,25 @@ class DeviceLink:
         # Every focus line, null and multi-display ones included: a second display's line made the
         # old exactly-one-line verdict False while the game was in front.
         focused = [line.strip() for line in output.splitlines() if "mCurrentFocus=" in line]
-        state = (f"adb exit {code}" if code else
-                 f"game in front={any(f' {self.package}/' in line for line in focused)}")
+        in_front = None if code else any(f" {self.package}/" in line for line in focused)
+        state = f"adb exit {code}" if code else f"game in front={in_front}"
         if state != self._focus_state:
             self._focus_state = state
             logger.info("Android focus: %s | %s", state, " ; ".join(focused) or "no focus line")
+        return in_front
+
+    def launch_game(self) -> bool:
+        """Start the game, or bring a running one back to the front: the launcher intent, never a
+        force-stop, so a crashed game cold-starts and a live one keeps its state. The package
+        passed _PACKAGE_NAME in detect_package, so it is shell-inert on the device."""
+        if self.package is None or self.serial is None:
+            return False
+        code, output = self._run(
+            self._adb("shell", "monkey", "-p", self.package,
+                      "-c", "android.intent.category.LAUNCHER", "1"),
+            self._config.command_timeout,
+        )
+        if code:
+            logger.error("Game launch failed (adb exit %d): %s", code, output.strip())
+            return False
+        return True

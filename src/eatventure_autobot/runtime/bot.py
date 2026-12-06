@@ -42,6 +42,9 @@ _DEVICE_POLL_SECONDS = 1.0
 _DEVICE_SNAPSHOT_MAX_AGE = 2.5
 # Unexpected handler/resume failures auto-resume until this many arrive with no hold between them.
 _CRASH_LIMIT = 3
+# Crash recovery: after the launch, Android's focus is re-read this often, for at most
+# DeviceConfig.command_timeout, until the game is in front.
+_FOCUS_POLL_SECONDS = 1.0
 
 
 # Names the state flow in effect. Bump it when the flow changes without a config change: the
@@ -63,7 +66,8 @@ FLOW_REVISION = (
     "nonblocking-hold-device-check-v1; guarded-hold-and-start-v2; template-consensus-v2; "
     "confirmed-station-reframe-v2; panel-header-pass-v1; waiting-panel-reread-v1; "
     "verify-reuses-read-v1; stats-close-in-handler-v1; idle-tap-reuses-frame-v1; "
-    "popup-fresh-hold-and-vision-throughput-v1; stats-stop-needs-grey-v1"
+    "popup-fresh-hold-and-vision-throughput-v1; stats-stop-needs-grey-v1; "
+    "game-away-relaunch-v1"
 )
 
 
@@ -101,6 +105,9 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
         self._device_snapshot: tuple[bool, float] | None = None
         self._device_poller: threading.Thread | None = None
         self._device_poller_closed = threading.Event()
+        # When the poll first saw Android report the game not in front, in this absence (None =
+        # in front, or not timing); _recover_game acts on it. Written by the poll thread.
+        self._game_away_since: float | None = None
         self._strategy_target_frame: np.ndarray | None = None
         self._detour_frames: dict[DetourRole, np.ndarray] = {}
         # The popup pre-check's clean frame, lent to the state handler's first read of this step.
@@ -335,6 +342,7 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
             if self._progress is not None:
                 self._progress.checkpoint("active")
             self._resume = None  # running again, by a person or by poll_resume
+            self._game_away_since = None  # an absence timed before the stop is stale
             self._watchdog.reset()
             self._last_box_scan_at = None  # a gap that spans a stop is not a scan cadence
             self._started_at = self._last_metrics_at = time.monotonic()
@@ -414,6 +422,8 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
                 self.stop()
                 self._arm_resume("target lost foreground")
                 return False
+            if self._recover_game():
+                return True  # the game was relaunched (or tried); the handler runs next step
 
             dismissed, observed = self._dismiss_popup()
             if dismissed:
@@ -565,8 +575,9 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
 
     def _poll_device(self) -> None:
         """The adb half of _device_available, off the bot thread (~70-106 ms per second measured
-        there): it only stores a snapshot, then runs the log-only Android focus check. Idles while
-        the bot is stopped; ends on close()."""
+        there): it only stores a snapshot, then runs the Android focus check and notes when the
+        game left the front (_note_focus); the reaction is _recover_game's, on the bot thread.
+        Idles while the bot is stopped; ends on close()."""
         link = self._device_link
         if link is None:
             return
@@ -575,10 +586,61 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
                 try:
                     self._device_snapshot = (link.connected(), time.monotonic())
                     if self._device_snapshot[0] and link.package is not None:
-                        link.log_focus()  # a log line on change; never stops the bot
+                        self._note_focus(link.check_focus())  # also a log line on change
                 except Exception:
                     logger.debug("Background device poll failed", exc_info=True)
             self._device_poller_closed.wait(_DEVICE_POLL_SECONDS)
+
+    def _note_focus(self, in_front: bool | None) -> None:
+        """Time one continuous absence of the game from the front. None (adb could not tell)
+        changes nothing: a lost device is _device_available's call."""
+        if in_front:
+            self._game_away_since = None
+        elif in_front is False and self._game_away_since is None:
+            self._game_away_since = self._clock()
+
+    def _recover_game(self) -> bool:
+        """Crash / force-close recovery; True = this step went to it. Acts only when the poll has
+        seen the game out of the front for game_away_seconds AND a fresh check still says so. Then
+        the launcher intent cold-starts a crashed game or brings a live one back (no force-stop),
+        the bot waits for Android to report it in front plus game_launch_settle_seconds with no
+        input, and restarts the station search. Every wait ends at once on a stop request.
+        ponytail: a game frozen while in front is not caught (no picture judgement, owner rule
+        2026-12-03); a launch that keeps failing retries every game_away_seconds with no cap, and
+        the flow keeps tapping whatever is on screen in between; a warm bring-to-front also waits
+        the full settle. Upgrade path: a pidof check to shorten the warm-case settle."""
+        device = self._config.device
+        link = self._device_link
+        away = self._game_away_since
+        if (link is None or link.package is None or away is None or device.game_away_seconds <= 0
+                or self._clock() - away < device.game_away_seconds):
+            return False
+        self._game_away_since = None  # the next attempt needs a new full window
+        if link.check_focus() is not False:  # back in front, or adb could not tell
+            return False
+        logger.warning("Game not in front for %.0f s; launching %s",
+                       self._clock() - away, link.package)
+        self.context.game_launches += 1
+        if not link.launch_game():
+            return True
+        for _ in range(math.ceil(device.command_timeout / _FOCUS_POLL_SECONDS)):
+            if link.check_focus():
+                break
+            if not self._sleep(_FOCUS_POLL_SECONDS):
+                return True
+        else:
+            logger.error("Game still not in front %.0f s after the launch; retrying after "
+                         "%.0f s away", device.command_timeout, device.game_away_seconds)
+            return True
+        if not self._sleep(device.game_launch_settle_seconds):
+            return True
+        self._reset_station_search()
+        self.context.invalidate_viewport()
+        self.state = State.FIND_RED_ICONS
+        self.context.state_attempt = 1
+        logger.info("Game back in front after a %.0f s settle; restarting the station search",
+                    device.game_launch_settle_seconds)
+        return True
 
     def _sleep(self, duration: float) -> bool:
         if duration <= 0:
