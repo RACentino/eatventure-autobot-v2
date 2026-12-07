@@ -73,6 +73,11 @@ _OPEN_BUTTON_CENTERS = BoundingBox(60, 360, 311, 581)
 # panel is pinned to its station, so a camera move or a neighbour's panel (~60 px away, IoU ~0.48)
 # fails it.
 _WAITING_PANEL_MIN_IOU = 0.9
+# The per-tap log line's words for what the tapped station's panel showed.
+_TAP_VERDICTS = {
+    StationPanel.AFFORDABLE: "affordable", StationPanel.LOCKED: "greyed",
+    StationPanel.MAX: "MAX", StationPanel.UNKNOWN: "no panel",
+}
 
 
 def _tally(counts: dict[StationPanel, int], panel: StationPanel) -> None:
@@ -253,22 +258,30 @@ class _HandlersMixin:
     def _handle_check_unlock(self) -> State:
         if not self._sleep(self._config.scrcpy_recovery.action_settle_delay):
             return State.CHECK_UNLOCK
+        # Only a station tap enters CHECK_UNLOCK, and a repeat (an unlock-click retry) is attempt 2.
         return self._check_unlock_on(
-            self._vision.capture(max_y=self._config.capture_regions.max_search_y)
+            self._vision.capture(max_y=self._config.capture_regions.max_search_y),
+            tapped=self.context.state_attempt == 1,
         )
 
-    def _check_unlock_on(self, frame: np.ndarray, panel: StationPanel | None = None) -> State:
-        """CHECK_UNLOCK's read of a settled station panel: the one a tap just opened, or a waiting
-        panel re-read in place (_reread_waiting_panel, which passes the verdict it already has)."""
+    def _check_unlock_on(
+        self, frame: np.ndarray, panel: StationPanel | None = None, *, tapped: bool = False,
+    ) -> State:
+        """CHECK_UNLOCK's read of a settled station panel: the one a tap just opened (tapped), or
+        a waiting panel re-read in place (_reread_waiting_panel, which passes the verdict it
+        already has)."""
         observed_at = self._clock()
         context = self.context
         context.waiting_panel = None
         region = None
         if self._config.strategy.enabled:
+            if tapped:  # logged before the read is booked: a 5th UNKNOWN raises the reset there
+                panel = self._vision.station_panel(frame) if panel is None else panel
+                self._log_station_tap(panel)
             panel = self._observe_strategy_panel(frame, panel)
             _tally(context.panel_reads, panel)
             if (context.gameplay_phase == GameplayPhase.ALTERNATE
-                    and panel != StationPanel.UNKNOWN and context.state_attempt == 1):
+                    and panel != StationPanel.UNKNOWN and tapped):
                 # A visit: the panel opened, not an ignored tap.
                 flow.count_detour_visit(context, self._clock())
             if panel in (StationPanel.MAX, StationPanel.UNKNOWN):
@@ -1122,11 +1135,13 @@ class _HandlersMixin:
         raise _ViewportError("Station search exhausted the configured down/up sweep")
 
     def _strategy_targets(self, frame: np.ndarray) -> list[MatchCandidate]:
+        """The stations this phase may tap: only those showing a red icon (owner rulings
+        2026-12-04 for the alternation, 2026-12-07 for every phase)."""
         phase = self.context.gameplay_phase
         if phase in (GameplayPhase.FIRST, GameplayPhase.LAST):
-            found, positional = self._vision.station_target_groups(frame)
+            found, positional = self._vision.station_target_groups(frame, affordable=True)
         else:
-            found = self._vision.station_targets(frame, affordable=phase == GameplayPhase.ALTERNATE)
+            found = self._vision.station_targets(frame, affordable=True)
             positional = []
         targets = [target for target in found if self._is_clickable(target.center)]
         for target in positional:
@@ -1400,8 +1415,8 @@ class _HandlersMixin:
 
     def _continue_tracked_station(self, ready_frame: np.ndarray) -> State | None:
         """What comes before any new station search: start the detour once FIRST ran out of time,
-        keep ALTERNATE on its two stations and gate its taps, or reuse the locked station. None:
-        nothing is tracked, so the search runs."""
+        keep ALTERNATE on its two stations, and re-tap the locked station only while it shows a red
+        icon. None: nothing is tracked, so the search runs."""
         context = self.context
         if flow.start_detour(context, self._clock(),
                              self._config.strategy.first_station_timeout_seconds):
@@ -1415,13 +1430,14 @@ class _HandlersMixin:
         anchor = context.strategy_anchor
         if anchor is None or context.target_viewport != context.viewport or not context.red_icons:
             return None
-        if context.gameplay_phase != GameplayPhase.ALTERNATE:
-            return self._reuse_station_anchor(ready_frame, anchor)
-        targets = self._strategy_targets(ready_frame)
-        if (gated := self._gate_detour_tap(ready_frame, targets)) is not None:
+        # The local look costs a few ms; the full scan (~150 ms) runs only when it sees no icon,
+        # since only the full one also knows template-free arrows. None: the icon is there.
+        targets = (None if self._vision.red_icon_near(ready_frame, anchor)
+                   else self._strategy_targets(ready_frame))
+        if (gated := self._gate_station_tap(ready_frame, targets)) is not None:
             return gated
         if context.strategy_anchor is None:
-            return None  # The second station lost its arrow; re-pick it from fresh observations.
+            return None  # The station lost its icon; re-pick from fresh observations.
         return self._reuse_station_anchor(ready_frame, anchor, targets)
 
     def _lock_station_target(self, target: MatchCandidate, frame: np.ndarray) -> State:
@@ -1621,21 +1637,31 @@ class _HandlersMixin:
         context.detour_waiting = False
         return target
 
-    def _gate_detour_tap(self, frame: np.ndarray, targets: list[MatchCandidate]) -> State | None:
-        """In ALTERNATE a locked station is tapped only while it shows a red icon. None: tap it
-        (the reuse branch runs), or re-pick the second station from this view; otherwise the
-        state that waits on the first station."""
+    def _gate_station_tap(
+        self, frame: np.ndarray, targets: list[MatchCandidate] | None,
+    ) -> State | None:
+        """Every phase taps a locked station only while it shows a red icon (owner rulings
+        2026-12-04 for the alternation, 2026-12-07 for every phase). targets: the phase's stations
+        with an icon on this frame, or None when the local look already saw the icon. None: tap
+        it (the reuse branch runs), or drop it and pick again from this view, scrolling the
+        normal search when nothing shows an icon (owner 2026-12-07: no waiting outside the
+        alternation); otherwise the alternation's wait on its first station."""
         context = self.context
         anchor = context.strategy_anchor
         tolerance = self._config.red_icon.fast_min_distance
-        if anchor is not None and any(math.dist(t.center, anchor) < tolerance for t in targets):
+        if anchor is not None and (targets is None or any(
+                math.dist(t.center, anchor) < tolerance for t in targets)):
             context.detour_waiting = False
             return None
-        if context.detour_role == DetourRole.FIRST:
+        phase = context.gameplay_phase
+        if phase == GameplayPhase.ALTERNATE and context.detour_role == DetourRole.FIRST:
             reference = self._strategy_target_frame
             if reference is not None and self._vision.viewport_still(reference, frame) is False:
                 context.invalidate_viewport()  # the camera moved: re-measure on the next FIND
             return self._detour_wait(DetourRole.FIRST)
+        if phase != GameplayPhase.ALTERNATE:
+            logger.info("Station: no red icon on the %s station at %s; picking again",
+                        phase.value, anchor)
         context.strategy_anchor = context.target_viewport = None
         context.red_icons = []
         return None
@@ -1668,6 +1694,19 @@ class _HandlersMixin:
         context.strategy_anchor = context.target_viewport = None
         context.red_icons = []
         self._log_phase_change(GameplayPhase.ALTERNATE, reason)
+
+    def _log_station_tap(self, panel: StationPanel) -> None:
+        """One line per station tap (every phase): where, the icon evidence it was picked on, and
+        what opened. A greyed panel after a tap means the icon was stale or not a station's."""
+        context = self.context
+        target = flow.current_red_icon_target(context)
+        if target is None:
+            return
+        phase = context.gameplay_phase.value
+        if context.gameplay_phase == GameplayPhase.ALTERNATE:
+            phase += f"/{context.detour_role.name.lower()}"
+        logger.info("Station tap: %s at %s [%s %.3f] -> panel %s", phase, target.center,
+                    target.template_name, target.confidence, _TAP_VERDICTS[panel])
 
     def _log_phase_change(self, before: GameplayPhase, reason: str) -> None:
         started = self.context.first_started_at

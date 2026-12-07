@@ -67,7 +67,7 @@ FLOW_REVISION = (
     "confirmed-station-reframe-v2; panel-header-pass-v1; waiting-panel-reread-v1; "
     "verify-reuses-read-v1; stats-close-in-handler-v1; idle-tap-reuses-frame-v1; "
     "popup-fresh-hold-and-vision-throughput-v1; stats-stop-needs-grey-v1; "
-    "game-away-relaunch-v1"
+    "game-away-relaunch-v1; every-phase-icon-gate-v2"
 )
 
 

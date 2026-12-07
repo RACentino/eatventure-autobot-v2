@@ -435,8 +435,8 @@ class LevelTransitionConfig:
 class ScrollConfig:
     pixel_step: int = 180
     distance_ratio: float = 1.0
-    max_cycles: int = 2
-    increment_step: int = 3
+    max_cycles: int = 3
+    increment_step: int = 2
     max_idle_pass_attempts: int = 1
     # duration: the shortest tested drag >= 1.5 x F max (185 ms) that always moved the camera:
     # 0.2 s moved 28/28 (0.15 s 12/12, 0.1 s 3/4, 0.0 s 0/4). A drag that does not move reads as a
@@ -670,7 +670,7 @@ class StrategyConfig:
     # middle pass, in-flow. A cash unlock makes the game ignore taps on the new station for a while
     # (bot.log 2026-12-02, 7 unlocks: taps 8.1-20.5 s after the unlock opened nothing, taps at 26.5
     # and 36.6 s worked), well inside this limit.
-    first_station_timeout_seconds: float = 90.0
+    first_station_timeout_seconds: float = 120.0
     # Station scroll gestures (~ScrollConfig.pixel_step each) from the first station's view down to
     # the second station's (cursor drag up), and back up (cursor drag down). Each switch re-locks
     # the station at its stored point (dead reckoning: a cash-gated first station shows no arrow to
@@ -680,7 +680,7 @@ class StrategyConfig:
     first_detour_scrolls_up: int = 2
     # Station panels opened on one station before switching to the other (the owner's "one visit
     # each"). A visit is a panel that opened (MAX, affordable or greyed), not an ignored tap.
-    first_detour_visits: int = 5
+    first_detour_visits: int = 10
     # The detour's only viable stations can sit in the first station's column at or above its old
     # row: that may be the first station itself, so there is no alternation; that station gets this
     # long, then LAST.

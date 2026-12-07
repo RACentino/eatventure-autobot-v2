@@ -719,20 +719,24 @@ class GameVision:
         return images, cv2.erode(stable, np.ones((31, 31), dtype=np.uint8))
 
     def station_target_groups(
-        self, frame: np.ndarray,
+        self, frame: np.ndarray, *, affordable: bool = False,
     ) -> tuple[list[MatchCandidate], list[MatchCandidate]]:
-        """FIRST and LAST read both kinds of station from the same outline."""
+        """FIRST and LAST read both kinds of station from the same outline. affordable=True keeps
+        only stations showing a red icon, footprints included (station_targets' rule)."""
         if self.world_bottom(frame) <= _WORLD_SEARCH_TOP:
             return [], []
         outline = _station_outline(frame)
-        return self.station_targets(frame, outline=outline), self.positional_station_targets(
-            frame, outline=outline,
-        )
+        arrows = self._station_arrows(frame) if affordable else None
+        return (self.station_targets(frame, affordable=affordable, outline=outline, arrows=arrows),
+                self.positional_station_targets(frame, outline=outline, arrows=arrows))
 
     def positional_station_targets(
         self, frame: np.ndarray, *, outline: np.ndarray | None = None,
+        arrows: list[MatchCandidate] | None = None,
     ) -> list[MatchCandidate]:
-        """Template-independent footprints and arrow shapes, ordered by world position."""
+        """Template-independent footprints and arrow shapes, ordered by world position. arrows
+        (_station_arrows): keep only what sits within red_icon.fast_min_distance of one of them or
+        of an arrow shape found here, i.e. stations showing a red icon."""
         bottom = self.world_bottom(frame)
         if bottom <= _WORLD_SEARCH_TOP:
             return []
@@ -757,9 +761,15 @@ class GameVision:
                     if target is not None:
                         candidates.append(target)
         row_tops = tuple(sorted({target.bounding_box.y_min for target in candidates}))
-        candidates.extend(self._positional_arrows(hsv, bottom, row_tops))
+        shapes = self._positional_arrows(hsv, bottom, row_tops)
+        candidates.extend(shapes)
         targets: list[MatchCandidate] = []
         tolerance = self._config.red_icon.fast_min_distance
+        if arrows is not None:
+            icons = [*arrows, *shapes]
+            candidates = [target for target in candidates
+                          if any(math.dist(target.center, icon.center) < tolerance
+                                 for icon in icons)]
         for target in candidates:
             if not any(math.dist(target.center, known.center) < tolerance
                        for known in targets):
@@ -828,14 +838,10 @@ class GameVision:
             return None
         return MatchCandidate("stationPosition", 0.0, (left + width // 2, top + height // 2), box)
 
-    def station_targets(
-        self, frame: np.ndarray, *, affordable: bool = False, outline: np.ndarray | None = None,
-    ) -> list[MatchCandidate]:
-        """Station click points from footprints or the existing arrow-to-station offset.
-        affordable=True keeps only stations showing a red icon: the arrows themselves, and a
-        marker or built station only while an arrow sits on it (the arrow is folded into such a
-        match below, so its name alone says nothing about affordability)."""
-        config = self._config.strategy
+    def _station_arrows(self, frame: np.ndarray) -> list[MatchCandidate]:
+        """Red icons moved to their station points (red_icon.offset), inside the world: what
+        station_targets builds on. Fast mode falls back to normal mode when it sees no icon in the
+        world outside the protected zones."""
         # The legacy scan cap excludes valid edge stations; the footer bounds the world.
         bottom = self.world_bottom(frame)
         if bottom <= _WORLD_SEARCH_TOP:
@@ -847,19 +853,62 @@ class GameVision:
         icons = self.find_red_icons(
             frame, force_normal_mode=not self.fast_red_icon_mode, search_region=region,
         )
-        zones = self._config.forbidden_zones
-        protected = (*zones.numbered_zones, zones.click_zone, *zones.event_zone_options.values())
         if self.fast_red_icon_mode and not any(
-            _WORLD_SEARCH_TOP <= icon.center[1] + offset_y < bottom
-            and 0 <= icon.center[0] + offset_x < frame.shape[1]
-            and not any(zone.contains(icon.center[0] + offset_x, icon.center[1] + offset_y)
-                        for zone in protected) for icon in icons
+            self._unprotected_world_point(frame, icon, bottom) for icon in icons
         ):
             icons = self.find_red_icons(frame, force_normal_mode=True, search_region=region)
-        arrows = [target for target in (shifted_candidate(icon, offset_x, offset_y)
-                                        for icon in icons)
-                  if _WORLD_SEARCH_TOP <= target.center[1] < bottom
-                  and 0 <= target.center[0] < frame.shape[1]]
+        return [target for target in (shifted_candidate(icon, offset_x, offset_y)
+                                      for icon in icons)
+                if _WORLD_SEARCH_TOP <= target.center[1] < bottom
+                and 0 <= target.center[0] < frame.shape[1]]
+
+    def _unprotected_world_point(
+        self, frame: np.ndarray, icon: MatchCandidate, bottom: int,
+    ) -> bool:
+        """The icon's station point is in the world and outside every protected zone."""
+        offset_x, offset_y = self._config.red_icon.offset
+        x, y = icon.center[0] + offset_x, icon.center[1] + offset_y
+        zones = self._config.forbidden_zones
+        return (_WORLD_SEARCH_TOP <= y < bottom and 0 <= x < frame.shape[1] and not any(
+            zone.contains(x, y)
+            for zone in (*zones.numbered_zones, zones.click_zone,
+                         *zones.event_zone_options.values())))
+
+    def red_icon_near(self, frame: np.ndarray, point: Point) -> bool:
+        """A red icon shows on the station at `point`, looked for only around it (a few ms instead
+        of station_targets' ~150). True only where station_targets(affordable=True) agrees: an arrow
+        of the current mode within red_icon.fast_min_distance whose station point is in the world
+        and outside the protected zones (in fast mode such an arrow is also what keeps that scan
+        from falling back to normal mode). False is no proof: the caller scans in full."""
+        bottom = self.world_bottom(frame)
+        if bottom <= _WORLD_SEARCH_TOP:
+            return False
+        offset_x, offset_y = self._config.red_icon.offset
+        margin = self._config.red_icon.fast_min_distance
+        icons = self.find_red_icons(
+            frame, force_normal_mode=not self.fast_red_icon_mode,
+            search_region=BoundingBox.around((point[0] - offset_x, point[1] - offset_y), margin),
+        )
+        return any(self._unprotected_world_point(frame, icon, bottom)
+                   and math.dist((icon.center[0] + offset_x, icon.center[1] + offset_y), point)
+                   < margin for icon in icons)
+
+    def station_targets(
+        self, frame: np.ndarray, *, affordable: bool = False, outline: np.ndarray | None = None,
+        arrows: list[MatchCandidate] | None = None,
+    ) -> list[MatchCandidate]:
+        """Station click points from footprints or the existing arrow-to-station offset.
+        affordable=True keeps only stations showing a red icon: the arrows themselves, and a
+        marker or built station only while an arrow sits on it (the arrow is folded into such a
+        match below, so its name alone says nothing about affordability). arrows: this frame's
+        _station_arrows, when the caller already has them."""
+        config = self._config.strategy
+        bottom = self.world_bottom(frame)
+        if bottom <= _WORLD_SEARCH_TOP:
+            return []
+        margin = self._config.red_icon.fast_min_distance
+        if arrows is None:
+            arrows = self._station_arrows(frame)
         if affordable and not arrows:
             return []
         markers = [name for name in config.marker_templates if name in self._loaded]
