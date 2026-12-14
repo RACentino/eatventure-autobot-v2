@@ -312,7 +312,7 @@ class FlowTimingConfig:
 
 @dataclass(frozen=True, slots=True)
 class CaptureRegionConfig:
-    max_search_y: int = 660
+    max_search_y: int = 710
     extended_search_y: int = 780
     upgrade_station_search_y: int = 760
     box_search_y: int = 780
@@ -610,6 +610,8 @@ class ForbiddenZoneConfig:
             1: Zone(310, 360, 70, 260),
             2: Zone(310, 360, 70, 320),
             3: Zone(310, 360, 70, 370),
+            4: Zone(310, 360, 70, 395),
+            5: Zone(310, 360, 70, 330),
         }
     )
     numbered_zones: tuple[Zone, ...] = (
