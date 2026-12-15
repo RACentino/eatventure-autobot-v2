@@ -435,6 +435,9 @@ class LevelTransitionConfig:
 class ScrollConfig:
     pixel_step: int = 180
     distance_ratio: float = 1.0
+    # Every station camera search, in every phase: for cycle 1..max_cycles, cycle x increment_step
+    # gestures down then as many up, then an end pass of max_cycles x increment_step + 2 (edge
+    # checks) toward the phase's edge. That total is the search's whole gesture budget (3 x 2: 32).
     max_cycles: int = 3
     increment_step: int = 2
     max_idle_pass_attempts: int = 1
@@ -651,17 +654,14 @@ class StrategyConfig:
     panel_threshold: float = 0.96
     max_threshold: float = 0.90
     max_text_min_value: int = 230
-    # Original 3/3/6/6 sweep, then one directed endpoint pass (up to 6 travel + 2 checks).
-    # Stop as soon as the required edge/target is verified; no third oscillation cycle.
-    viewport_limit: int = 26
     # Minimum interval for post-scroll stillness samples, pre-hold rounds and target views.
     # The handlers also time the full two-pair stillness proof and distinct target/control
     # observations against the measured scrcpy gap, independent of detector speed.
     target_observation_interval: float = 0.05
-    # Camera-localization errors (panel did not close, gesture limit, camera did not settle,
-    # sweep exhausted, station unobservable) reset the station search in-flow, as a station panel
-    # UNKNOWN for upgrade_station.search_attempts reads in a row always does, instead of an
-    # immediate self-stop, which cost ~62 s each (resume idle counts from the stop).
+    # Camera-localization errors (panel did not close, camera did not settle, scroll sweep
+    # exhausted, HUD nudge stuck, station unobservable) reset the station search in-flow, as a
+    # station panel UNKNOWN for upgrade_station.search_attempts reads in a row always does,
+    # instead of an immediate self-stop, which cost ~62 s each (resume idle counts from the stop).
     # False restores the immediate self-stop for these errors.
     viewport_error_reset: bool = True
     # Owner rule: a first station not MAX this many seconds (wall clock) after its first selection

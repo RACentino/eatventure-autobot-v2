@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
-from eatventure_autobot.domain.config import BotConfig
+from eatventure_autobot.domain.config import BotConfig, ScrollConfig
 from eatventure_autobot.domain.errors import ObservationError
 from eatventure_autobot.domain.protocols import InputController
 from eatventure_autobot.domain.state import (
@@ -82,6 +82,14 @@ _TAP_VERDICTS = {
 
 def _tally(counts: dict[StationPanel, int], panel: StationPanel) -> None:
     counts[panel] = counts.get(panel, 0) + 1
+
+
+def _sweep_gestures(scroll: ScrollConfig) -> int:
+    """A station search's whole gesture budget, from the scroll config alone: the cycle legs
+    (cycle x increment_step down, then as many up, for each cycle) plus the end pass (the largest
+    leg and _EDGE_STILL_CHECKS edge checks). 3 cycles x 2: 24 + 8 = 32."""
+    largest_leg = scroll.max_cycles * scroll.increment_step
+    return largest_leg * (scroll.max_cycles + 1) + largest_leg + _EDGE_STILL_CHECKS
 
 
 class _ViewportError(ObservationError):
@@ -1053,11 +1061,12 @@ class _HandlersMixin:
 
     def _strategy_scroll(self, direction: int) -> bool | None:
         """False means unchanged views; True means changed/uncertain; None cancels the attempt."""
-        if self.context.strategy_scrolls >= self._config.strategy.viewport_limit:
-            raise _ViewportError("Station viewport search limit reached; recalibrate localization")
-        self.context.strategy_scrolls += 1
-        before = self._vision.capture()
         scroll = self._config.scroll
+        budget = _sweep_gestures(scroll)
+        if self.context.strategy_sweep_moves >= budget:
+            raise _ViewportError(
+                f"Station search exhausted the configured scroll sweep ({budget} gestures)")
+        before = self._vision.capture()
         x, y = self._config.click_targets.scroll_start_pos
         distance = round(scroll.pixel_step * scroll.distance_ratio)
         destination = y - direction * distance
@@ -1065,9 +1074,9 @@ class _HandlersMixin:
         if not moved:
             return None
         self.context.strategy_sweep_moves += 1
-        logger.info("Station scroll %s (mouse drag %s): %s/%s gestures",
+        logger.info("Station scroll %s (mouse drag %s): %s/%s sweep gestures",
                     "down" if direction > 0 else "up", "up" if direction > 0 else "down",
-                    self.context.strategy_scrolls, self._config.strategy.viewport_limit)
+                    self.context.strategy_sweep_moves, budget)
         self.context.invalidate_viewport()
         if not self._sleep(scroll.post_scroll_settle):
             return None
@@ -1118,8 +1127,6 @@ class _HandlersMixin:
 
     def _strategy_sweep_direction(self) -> int:
         context = self.context
-        if context.gameplay_phase == GameplayPhase.REVERSE_MIDDLE:
-            return 1 if context.strategy_seek else -1
         remaining = context.strategy_sweep_moves
         scroll = self._config.scroll
         for cycle in range(1, scroll.max_cycles + 1):
@@ -1128,11 +1135,10 @@ class _HandlersMixin:
                 if remaining < leg_length:
                     return direction
                 remaining -= leg_length
-        # A final moving gesture can reach an edge without proving it stationary. Preserve
-        # both original cycles, then allow one largest-leg approach plus two edge checks.
-        if remaining < scroll.max_cycles * scroll.increment_step + 2:
-            return -1 if context.gameplay_phase == GameplayPhase.FIRST else 1
-        raise _ViewportError("Station search exhausted the configured down/up sweep")
+        # The end pass: a final moving gesture can reach an edge without proving it stationary,
+        # so the largest leg plus the edge checks go toward the phase's edge. _strategy_scroll
+        # ends the search once the whole sweep (_sweep_gestures) is spent.
+        return -1 if context.gameplay_phase == GameplayPhase.FIRST else 1
 
     def _strategy_targets(self, frame: np.ndarray) -> list[MatchCandidate]:
         """The stations this phase may tap: only those showing a red icon (owner rulings
@@ -1236,11 +1242,20 @@ class _HandlersMixin:
         return State.CLICK_RED_ICON
 
     def _scroll_station_into_view(self, target: MatchCandidate, before: np.ndarray) -> State:
-        moved = self._strategy_scroll(-1)
+        """Scroll the camera up so a station above the panel band (or in a forbidden zone)
+        slides down to a tappable point. _EDGE_STILL_CHECKS still gestures in a row: it is stuck
+        at the route's top edge, so the station search resets in-flow."""
+        context = self.context
+        moved = self._strategy_scroll(_CAMERA_UP)
         if moved is None:
             return State.FIND_RED_ICONS
         if not moved:
+            context.strategy_stationary_count += 1
+            if context.strategy_stationary_count >= _EDGE_STILL_CHECKS:
+                raise _ViewportError(
+                    "Station cannot be scrolled clear of the HUD or a forbidden zone")
             return State.UPGRADE_STATS
+        context.strategy_stationary_count = 0
         observation = self._observe_station_targets(
             self._vision.capture(), fresh_entry=False, prefer_visible=True,
         )
@@ -1605,7 +1620,7 @@ class _HandlersMixin:
         gestures = (0 if context.detour_same_view
                     else strategy.first_detour_scrolls_up if upward
                     else strategy.first_detour_scrolls_down)
-        context.strategy_scrolls = 0  # every switch is a fresh, bounded camera move
+        context.strategy_sweep_moves = 0  # every switch is a fresh, bounded camera move
         if self._detour_scroll(_CAMERA_UP if upward else _CAMERA_DOWN, gestures) is None:
             return self._after_detour_scroll()
         context.detour_role, context.detour_visits = role, 0
@@ -1738,19 +1753,9 @@ class _HandlersMixin:
         return State.UPGRADE_STATS if moved is not None else State.FIND_RED_ICONS
 
     def _scroll_for_missing_station(self) -> State:
-        context = self.context
-        direction = 1 if context.gameplay_phase == GameplayPhase.FIRST else -1
-        moved = self._strategy_scroll(direction)
-        if moved is None:
-            return State.FIND_RED_ICONS
-        context.strategy_stationary_count = 0 if moved else context.strategy_stationary_count + 1
-        if (context.gameplay_phase == GameplayPhase.REVERSE_MIDDLE
-                and context.strategy_stationary_count >= _EDGE_STILL_CHECKS
-                and not context.strategy_reanchored):
-            context.strategy_reanchored = True
-            context.strategy_seek = True
-            context.restart_camera_search()
-        return State.UPGRADE_STATS
+        """No station with a red icon in view: the next gesture of the scroll-config sweep."""
+        moved = self._strategy_scroll(self._strategy_sweep_direction())
+        return State.FIND_RED_ICONS if moved is None else State.UPGRADE_STATS
 
     def _end_unlock_sequence(self, *, completed: bool) -> None:
         """One New Level attempt is over, completed or given up: tally it against the way it was

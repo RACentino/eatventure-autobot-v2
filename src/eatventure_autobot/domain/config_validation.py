@@ -159,6 +159,8 @@ def validate_scroll(config: ScrollConfig) -> None:
         raise ConfigError(f"pixel_step must be > 0, got {config.pixel_step}")
     if config.max_cycles < 1:
         raise ConfigError(f"max_cycles must be >= 1, got {config.max_cycles}")
+    if config.increment_step < 1:  # the only bound on a station search's gestures
+        raise ConfigError(f"scroll.increment_step must be >= 1, got {config.increment_step}")
 
 
 def validate_close_button(config: CloseButtonConfig, threshold: float) -> None:
@@ -207,11 +209,6 @@ def _validate_strategy(config: StrategyConfig) -> None:
         raise ConfigError("strategy.target_observation_interval must be > 0")
     if not 0 < config.max_text_min_value < 255:
         raise ConfigError("strategy.max_text_min_value must be between 1 and 254")
-    if config.viewport_limit < 1:
-        raise ConfigError("strategy.viewport_limit must be positive")
-    for name in ("first_detour_scrolls_down", "first_detour_scrolls_up"):
-        if not 0 <= getattr(config, name) < config.viewport_limit:
-            raise ConfigError(f"strategy.{name} must be >= 0 and below viewport_limit")
     if config.first_detour_visits < 1:
         raise ConfigError("strategy.first_detour_visits must be >= 1")
     if config.first_detour_fallback_seconds <= 0:

@@ -41,13 +41,11 @@ class FlowContext:
     target_viewport: int | None = None
     strategy_seek: bool = True
     strategy_fresh_entry: int = 0  # remaining localization probes at a confirmed arrival
-    # strategy_scrolls: station gestures tried in this camera search, refused drags included (the
-    # viewport_limit budget). strategy_sweep_moves: the ones that landed, which is where the
-    # down/up sweep stands; a refused drag moves no camera, so it must not advance the sweep.
-    strategy_scrolls: int = 0
+    # strategy_sweep_moves: station gestures that landed in this camera search: where the
+    # scroll-config sweep stands and how much of its budget is spent. A refused drag moves no
+    # camera, so it neither advances the sweep nor spends the budget.
     strategy_sweep_moves: int = 0
     strategy_stationary_count: int = 0
-    strategy_reanchored: bool = False
     strategy_unknown_panels: int = 0
     strategy_anchor: Point | None = None
     # First-station timeout alternation (strategy.first_station_timeout_seconds). first_started_at:
@@ -211,7 +209,7 @@ class FlowContext:
 
     def restart_camera_search(self) -> None:
         """A new bounded camera search: fresh gesture budget, sweep start and edge evidence."""
-        self.strategy_scrolls = self.strategy_sweep_moves = self.strategy_stationary_count = 0
+        self.strategy_sweep_moves = self.strategy_stationary_count = 0
 
     def restart_route(self) -> None:
         """A restaurant's station order starts over at FIRST, with a fresh first-station clock."""
@@ -270,7 +268,6 @@ class FlowContext:
         self.work_done = False
         self.consecutive_failed_upgrade_searches = 0
         self.strategy_unknown_panels = 0
-        self.strategy_reanchored = False
         self.strategy_fresh_entry = 0
         self.idle_scrolls = 0
         self.state_attempt = 1

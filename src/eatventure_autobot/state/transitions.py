@@ -468,7 +468,6 @@ def confirm_restaurant(context: FlowContext, start_visible: bool) -> bool:
     context.restart_route()
     context.strategy_seek = True
     context.restart_camera_search()
-    context.strategy_reanchored = False
     return True
 
 
