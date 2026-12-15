@@ -85,13 +85,19 @@ class LinuxWindowCapture(PyWinCtlWindowCapture):
         if "XFCE" in os.getenv("XDG_CURRENT_DESKTOP", "").upper().split(":"):
             try:
                 status = subprocess.run(
-                    ["xfce4-screensaver-command", "--query"], capture_output=True, text=True,
-                    timeout=2, check=False, env={**os.environ, "LC_ALL": "C"},
+                    ["xfce4-screensaver-command", "--query"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                    check=False,
+                    env={**os.environ, "LC_ALL": "C"},
                 )
                 if status.returncode == 0 and "The screensaver is active" in status.stdout:
                     wake = subprocess.run(
-                        ["xfce4-screensaver-command", "--deactivate"], capture_output=True,
-                        timeout=2, check=False,
+                        ["xfce4-screensaver-command", "--deactivate"],
+                        capture_output=True,
+                        timeout=2,
+                        check=False,
                     )
                     if wake.returncode != 0:
                         return False

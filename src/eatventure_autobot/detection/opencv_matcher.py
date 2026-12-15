@@ -25,7 +25,6 @@ from eatventure_autobot.domain.types import (
     MatchCandidate,
     MatchResult,
     Point,
-    TemplateExplanation,
 )
 
 logger = logging.getLogger(__name__)
@@ -68,29 +67,32 @@ def _search_crop(
 def _match_template(
     screenshot: np.ndarray, template: np.ndarray, mask: np.ndarray | None, template_name: str
 ) -> np.ndarray | None:
-    match_mask = (None if mask is not None and mask.dtype == np.uint8 and np.all(mask)
-                  else mask)
+    match_mask = None if mask is not None and mask.dtype == np.uint8 and np.all(mask) else mask
     try:
-        if (match_mask is not None and match_mask.ndim == 2
-                and match_mask.dtype == np.uint8):
+        if match_mask is not None and match_mask.ndim == 2 and match_mask.dtype == np.uint8:
             left, top, width, height = cv2.boundingRect(match_mask)
             if width and height:
                 frame_height, frame_width = screenshot.shape[:2]
                 template_height, template_width = template.shape[:2]
                 # Keep the original placement grid while removing zero-mask borders.
                 screenshot = screenshot[
-                    top:frame_height - template_height + top + height,
-                    left:frame_width - template_width + left + width,
+                    top : frame_height - template_height + top + height,
+                    left : frame_width - template_width + left + width,
                 ]
-                template = template[top:top + height, left:left + width]
-                match_mask = match_mask[top:top + height, left:left + width]
+                template = template[top : top + height, left : left + width]
+                match_mask = match_mask[top : top + height, left : left + width]
                 match_mask = None if np.all(match_mask) else match_mask
         # Identical channels repeat the same normalized score; preserve genuine colour inputs.
-        if (screenshot.ndim == template.ndim == 3
-                and screenshot.shape[2] == template.shape[2] == 3
-                and (match_mask is None or match_mask.ndim == 2)
-                and all(np.array_equal(image[..., 0], image[..., channel])
-                        for image in (screenshot, template) for channel in (1, 2))):
+        if (
+            screenshot.ndim == template.ndim == 3
+            and screenshot.shape[2] == template.shape[2] == 3
+            and (match_mask is None or match_mask.ndim == 2)
+            and all(
+                np.array_equal(image[..., 0], image[..., channel])
+                for image in (screenshot, template)
+                for channel in (1, 2)
+            )
+        ):
             screenshot = np.ascontiguousarray(screenshot[..., 0])
             template = np.ascontiguousarray(template[..., 0])
         result = cv2.matchTemplate(screenshot, template, cv2.TM_SQDIFF_NORMED, mask=match_mask)
@@ -105,13 +107,19 @@ def _match_template(
 
 
 def _red_channel_rules_out(
-    frame: np.ndarray, template: np.ndarray, mask: np.ndarray | None,
-    threshold: float, template_name: str,
+    frame: np.ndarray,
+    template: np.ndarray,
+    mask: np.ndarray | None,
+    threshold: float,
+    template_name: str,
 ) -> bool:
     """Only reject. A tentative match still needs the full colour grid for scores and ties."""
-    if (frame.dtype != np.uint8 or template.dtype != np.uint8 or not 0 < threshold <= 1
-            or (mask is not None and (mask.ndim != 2 or mask.dtype != np.uint8
-                                      or not np.all(mask)))):
+    if (
+        frame.dtype != np.uint8
+        or template.dtype != np.uint8
+        or not 0 < threshold <= 1
+        or (mask is not None and (mask.ndim != 2 or mask.dtype != np.uint8 or not np.all(mask)))
+    ):
         return False
     height, width = template.shape[:2]
     # SSD_red <= SSD_BGR. The normalized colour denominator is ||T|| * ||window||,
@@ -123,14 +131,15 @@ def _red_channel_rules_out(
     limit = (1 - threshold) * template_norm * window_norm_max
     rounding = _SQDIFF_ROUNDOFF * window_norm_max**2
     try:
-        errors = cv2.matchTemplate(cv2.extractChannel(frame, 2), cv2.extractChannel(template, 2),
-                                   cv2.TM_SQDIFF)
+        errors = cv2.matchTemplate(
+            cv2.extractChannel(frame, 2), cv2.extractChannel(template, 2), cv2.TM_SQDIFF
+        )
         left, top, span_x, span_y = cv2.boundingRect((errors <= limit + rounding).astype(np.uint8))
     except cv2.error:
         return False
     if not span_x:
         return True
-    crop = frame[top:top + span_y + height - 1, left:left + span_x + width - 1]
+    crop = frame[top : top + span_y + height - 1, left : left + span_x + width - 1]
     if crop.size >= _MAX_PREFILTER_CROP_SHARE * frame.size:
         return False
     scores = _match_template(crop, template, mask, template_name)
@@ -231,28 +240,6 @@ def _hsv_match_ratio(
     return matched_count / active_count
 
 
-def _hsv_median(
-    screenshot: np.ndarray, template: np.ndarray, location: Point, mask: np.ndarray | None
-) -> tuple[int, int, int] | None:
-    """Median (H, S, V) of the template's visible pixels at `location`; None when the window falls
-    off the frame, has no visible pixels or can't be converted. Diagnostics only (stall probe)."""
-    x, y = location
-    height, width = template.shape[:2]
-    roi = screenshot[y : y + height, x : x + width]
-    if roi.shape[:2] != (height, width):
-        return None
-    active = np.ones((height, width), dtype=bool) if mask is None else mask > 0
-    if not active.any():
-        return None
-    try:
-        hsv_region = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    except cv2.error as exc:
-        logger.debug("HSV median conversion failed: %s", exc)
-        return None
-    hue, saturation, value = (int(np.median(hsv_region[:, :, c][active])) for c in range(3))
-    return hue, saturation, value
-
-
 def _check_hsv_gate(
     screenshot: np.ndarray,
     template: np.ndarray,
@@ -331,9 +318,9 @@ class OpenCvTemplateMatcher:
         left, top = 0, 0
         if mask is not None:
             left, top, width, height = cv2.boundingRect(mask)
-            mask = np.ascontiguousarray(mask[top:top + height, left:left + width])
+            mask = np.ascontiguousarray(mask[top : top + height, left : left + width])
         crop_name = f"{template_name}:visible"
-        crop = np.ascontiguousarray(template[top:top + height, left:left + width])
+        crop = np.ascontiguousarray(template[top : top + height, left : left + width])
         self._templates[crop_name] = (crop, mask)
         return crop_name, (left, top), (width, height)
 
@@ -349,7 +336,8 @@ class OpenCvTemplateMatcher:
         threshold: float,
         hsv_gate: HsvGate | None = None,
         search_region: BoundingBox | None = None,
-        *, reject_by_red: bool = False,
+        *,
+        reject_by_red: bool = False,
     ) -> MatchResult:
         template, mask = self._lookup(template_name)
         frame = _as_bgr(frame, "frame")
@@ -357,7 +345,11 @@ class OpenCvTemplateMatcher:
         if template.shape[0] > frame.shape[0] or template.shape[1] > frame.shape[1]:
             return MatchResult(found=False, best=None)
         if reject_by_red and _red_channel_rules_out(
-            frame, template, mask, threshold, template_name,
+            frame,
+            template,
+            mask,
+            threshold,
+            template_name,
         ):
             return MatchResult(found=False, best=None)
         result = _match_template(frame, template, mask, template_name)
@@ -376,34 +368,6 @@ class OpenCvTemplateMatcher:
         box = BoundingBox(location[0], location[1], location[0] + width, location[1] + height)
         candidate = MatchCandidate(template_name, confidence, center, box)
         return MatchResult(found=True, best=candidate)
-
-    def explain_template(
-        self, frame: np.ndarray, template_name: str, hsv_gate: HsvGate | None = None
-    ) -> TemplateExplanation | None:
-        """The single best raw match of a template with no threshold or gate applied, plus how
-        much of it sits inside `hsv_gate` — what the detector saw when it reported no match.
-        Diagnostics only (the stall probe); never used to decide a click."""
-        template, mask = self._lookup(template_name)
-        frame = _as_bgr(frame, "frame")
-        if template.shape[0] > frame.shape[0] or template.shape[1] > frame.shape[1]:
-            return None
-        result = _match_template(frame, template, mask, template_name)
-        if result is None:
-            return None
-        min_value, _, min_location, _ = cv2.minMaxLoc(result)
-        confidence = float(1.0 - min_value)
-        if not np.isfinite(confidence):
-            return None
-        location = (int(min_location[0]), int(min_location[1]))
-        ratio = (
-            None
-            if hsv_gate is None
-            else _hsv_match_ratio(frame, template, location, mask, hsv_gate)
-        )
-        height, width = template.shape[:2]
-        center = (location[0] + width // 2, location[1] + height // 2)
-        median = _hsv_median(frame, template, location, mask)
-        return TemplateExplanation(template_name, confidence, center, ratio, median)
 
     def find_template_candidates(
         self,
@@ -458,13 +422,22 @@ class OpenCvTemplateMatcher:
         """Convert the frame to HSV once when gating, and reuse it across templates."""
         frame_bgr = _as_bgr(frame, "frame")
         hsv_frame = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV) if hsv_gate is not None else None
-        if (reject_empty_hsv and hsv_frame is not None and hsv_gate is not None
-                and not self._hsv_window_possible(hsv_frame, template_names, hsv_gate)):
+        if (
+            reject_empty_hsv
+            and hsv_frame is not None
+            and hsv_gate is not None
+            and not self._hsv_window_possible(hsv_frame, template_names, hsv_gate)
+        ):
             return []
 
         def one(name: str) -> list[MatchCandidate]:
             return self.find_template_candidates(
-                frame_bgr, name, threshold, min_distance, hsv_gate, hsv_frame=hsv_frame,
+                frame_bgr,
+                name,
+                threshold,
+                min_distance,
+                hsv_gate,
+                hsv_frame=hsv_frame,
                 search_region=search_region,
             )
 
@@ -478,7 +451,10 @@ class OpenCvTemplateMatcher:
         return [candidate for found in per_template for candidate in found]
 
     def _hsv_window_possible(
-        self, hsv: np.ndarray, names: tuple[str, ...], gate: HsvGate,
+        self,
+        hsv: np.ndarray,
+        names: tuple[str, ...],
+        gate: HsvGate,
     ) -> bool:
         """A crate needs the gate's pixel share even inside its own, smaller visible mask."""
         width = height = 0
@@ -494,8 +470,14 @@ class OpenCvTemplateMatcher:
         pixels = hsv_ranges_mask(hsv, gate.ranges)
         pixels //= 255
         # Zero padding at right/bottom also covers smaller templates flush against either edge.
-        counts = cv2.boxFilter(pixels, cv2.CV_32S, (width, height), anchor=(0, 0),
-                               normalize=False, borderType=cv2.BORDER_CONSTANT)
+        counts = cv2.boxFilter(
+            pixels,
+            cv2.CV_32S,
+            (width, height),
+            anchor=(0, 0),
+            normalize=False,
+            borderType=cv2.BORDER_CONSTANT,
+        )
         return float(counts.max()) / min(visible_counts) >= gate.min_match_ratio
 
     def suppress_overlaps(

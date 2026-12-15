@@ -63,6 +63,5 @@ class State(Enum):
 # The New Level dialog has a red X of its own, and it looks exactly like the boot popup's. While one
 # of these states owns the screen the popup-closing rule is hard-locked: no capture, no click.
 X_LOCKED_STATES = frozenset(
-    {State.CHECK_NEW_LEVEL, State.TRANSITION_LEVEL, State.WAIT_FOR_UNLOCK,
-     State.CONFIRM_RESTAURANT}
+    {State.CHECK_NEW_LEVEL, State.TRANSITION_LEVEL, State.WAIT_FOR_UNLOCK, State.CONFIRM_RESTAURANT}
 )

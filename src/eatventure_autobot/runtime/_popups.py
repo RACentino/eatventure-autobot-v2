@@ -40,8 +40,7 @@ class _PopupMixin:
 
     if TYPE_CHECKING:  # annotation only: nothing here exists at runtime
 
-        def _sleep(self, duration: float) -> bool:
-            ...
+        def _sleep(self, duration: float) -> bool: ...
 
     def _dismiss_popup(self) -> tuple[bool, np.ndarray | None]:
         """Red-X priority: runs before the state handler, so it outranks every handler and asset.
@@ -74,8 +73,11 @@ class _PopupMixin:
         target = found[0]
         x, y = target.center
         last = self._close_last_pos
-        same_spot = (last is not None and abs(last[0] - x) <= _CLOSE_SAME_SPOT_PX
-                     and abs(last[1] - y) <= _CLOSE_SAME_SPOT_PX)
+        same_spot = (
+            last is not None
+            and abs(last[0] - x) <= _CLOSE_SAME_SPOT_PX
+            and abs(last[1] - y) <= _CLOSE_SAME_SPOT_PX
+        )
         if same_spot and self._close_streak >= config.max_consecutive_clicks:
             self.context.close_suppressed += 1
             self._close_last_pos, self._close_streak = None, 0

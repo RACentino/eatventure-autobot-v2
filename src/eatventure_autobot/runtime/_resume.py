@@ -64,11 +64,9 @@ class _ResumeMixin:
     if TYPE_CHECKING:  # annotation only: nothing here exists at runtime
 
         @property
-        def running(self) -> bool:
-            ...
+        def running(self) -> bool: ...
 
-        def start(self, *, report: bool=True) -> bool:
-            ...
+        def start(self, *, report: bool = True) -> bool: ...
 
         def _device_available(self, *, force: bool = False) -> bool: ...
 
@@ -87,9 +85,7 @@ class _ResumeMixin:
         if self._progress is not None:
             self._progress.checkpoint("recovery")
         now = self._clock()
-        self._resume = _ResumeWatch(
-            reason, now, now, now, now + self._config.resume.check_seconds
-        )
+        self._resume = _ResumeWatch(reason, now, now, now, now + self._config.resume.check_seconds)
 
     def poll_resume(self, last_key_at: float) -> None:
         """Called on every pass of the main loop while the bot is stopped; a no-op unless armed.
@@ -129,9 +125,10 @@ class _ResumeMixin:
             self._input.release_left_button()
             if self._count_crash():  # retry on the watch's own capped backoff
                 watch.attempts += 1
-                watch.check_at = now + min(_RESUME_MAX_BACKOFF_SECONDS,
-                                           self._config.resume.check_seconds
-                                           * 2 ** min(watch.attempts, 20))
+                watch.check_at = now + min(
+                    _RESUME_MAX_BACKOFF_SECONDS,
+                    self._config.resume.check_seconds * 2 ** min(watch.attempts, 20),
+                )
                 self._resume, self.pause_reason = watch, PauseReason.RECOVERY
                 return
             self._resume = None
@@ -167,8 +164,9 @@ class _ResumeMixin:
             self._bind_existing_mirror()
             ready = self._vision.environment_ready()
         watch.attempts += 1
-        backoff = min(_RESUME_MAX_BACKOFF_SECONDS,
-                      config.check_seconds * 2 ** min(watch.attempts, 20))
+        backoff = min(
+            _RESUME_MAX_BACKOFF_SECONDS, config.check_seconds * 2 ** min(watch.attempts, 20)
+        )
         watch.check_at = now + backoff
         if not ready:
             # Not ready means start() would touch the window (usually: another app has the focus).

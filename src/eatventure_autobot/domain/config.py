@@ -23,11 +23,10 @@ between them; a gap whose repeated frame only repeats a harmless scan = 0. A bli
 capture = the slowest measured settle of that UI change; before a dependent blind tap, + F max.
 A deadline that ends the moment the awaited event arrives = 2 x the longest observed duration (it
 costs time only when the event never comes); a window that always runs in full, and the stall
-watchdog, = 1.5 x the longest legitimate duration. The active flow is strategy mode
-(strategy.enabled); legacy-only caveats are noted at the fields they affect.
+watchdog, = 1.5 x the longest legitimate duration.
 
-Operator pins: state_delay 0; hover disabled, hover_duration 0; hold cap 15 s; stats burst 1.5 s
-with a 16 ms inter-click pause.
+Operator pins: state_delay 0; hover disabled, hover_duration 0; hold cap 15 s; stats burst cap 5 s
+(f876184; the early stop ends most bursts far sooner) with a 16 ms inter-click pause.
 """
 
 from dataclasses import dataclass, field
@@ -55,10 +54,9 @@ class WindowConfig:
 class ScrcpyRecoveryConfig:
     enabled: bool = True
     # Rescans after a miss. 0: the scan itself (box >= 53 ms) already spans the median frame gap
-    # (33 ms), and a repeated frame only repeats a harmless scan; red icons and boxes persist, so
-    # the next pass sees what this one missed. A fresh-frame guarantee (F max - 53 = 70 ms) would
-    # cost every empty box pass ~1.5% of run time. red_icon_delay is legacy-mode only.
-    red_icon_delay: float = 0.0
+    # (33 ms), and a repeated frame only repeats a harmless scan; boxes persist, so the next pass
+    # sees what this one missed. A fresh-frame guarantee (F max - 53 = 70 ms) would cost every
+    # empty box pass ~1.5% of run time.
     box_delay: float = 0.0
     # An empty crate pass re-captured and re-ran the New Level, footer and crate scans at once
     # (box_delay 0 made the "recovery" rescan immediate): 678 of 943 passes on 2026-12-02, each
@@ -137,7 +135,8 @@ class BoxDetectionConfig:
             HsvRange((18, 130, 235), (18, 130, 245)),
             HsvRange((18, 131, 120), (18, 190, 245)),
             HsvRange((20, 115, 220), (20, 125, 245)),
-            HsvRange((23, 65, 140), (30, 115, 255)),),
+            HsvRange((23, 65, 140), (30, 115, 255)),
+        ),
         min_match_ratio=0.390,
     )
     template_names: tuple[str, ...] = ("box1", "box2", "box3", "box4")
@@ -177,8 +176,8 @@ class UpgradeStationConfig:
         ),
         min_match_ratio=0.50,
     )
-    # Retry gap (legacy-mode search): a capture + station scan takes >= 86 ms, past the p99 frame
-    # gap (80 ms), so no added wait is needed for the next attempt to see a new frame.
+    # SEARCH_UPGRADE_STATION's retry gap: a capture + station scan takes >= 86 ms, past the p99
+    # frame gap (80 ms), so no added wait is needed for the next attempt to see a new frame.
     search_interval: float = 0.0
     search_attempts: int = 5
     failed_searches_before_scroll: int = 3
@@ -202,15 +201,13 @@ class UpgradeStationConfig:
     # Each verify attempt (capture + station match) takes >= 86 ms, past the p99 frame gap, so
     # retries need no added wait. This 0 also clamps the hold poll below to its 1 ms floor.
     verify_search_interval: float = 0.0
-    # 0: in strategy mode the panel was already read settled (CHECK_UNLOCK / SEARCH) before the
-    # hold, and the two rounds are spaced by strategy.target_observation_interval. Legacy mode
-    # also uses this after its priming click; there the 4-attempt round (>= 344 ms) outlasts the
-    # 265 ms panel settle.
+    # 0: the panel was already read settled (CHECK_UNLOCK / SEARCH) before the hold, and the two
+    # rounds are spaced by strategy.target_observation_interval.
     verify_settle_delay: float = 0.0
     # Consecutive misses required before a hold treats the station as gone; debounces a single
-    # flaky/transient miss so a real hold isn't cut short by one bad frame. Each tick now does a
-    # single capture+check (see EatventureBot._station_disappeared), so this cross-tick count is
-    # the only debounce mechanism left.
+    # flaky/transient miss so a real hold isn't cut short by one bad frame. Each tick does a single
+    # capture+check (_HandlersMixin._make_disappearance_check), so this cross-tick count is the
+    # only debounce mechanism left.
     # NOTE: v1's value (1) provides zero actual debounce — a single miss already ends the hold.
     # Reverted to 1 anyway as a deliberate, confirmed tradeoff: this codebase's state-handler flow
     # now follows v1's verbatim, including this known flakiness. Raise to >= 2 to restore real
@@ -288,10 +285,9 @@ class FlowTimingConfig:
     # floor): the smallest nonzero wait. At ~2.4 steps/s it adds ~0.24% to run time; 0 would
     # busy-spin a core while the bot is stopped or waiting for the event-count prompt.
     event_loop_interval: float = 0.001
-    # 0: in strategy mode CHECK_NEW_LEVEL's idle click is a no-op, so this would be pure dead time,
-    # and WAIT_FOR_UNLOCK's dialog settle is carried by level_transition.settle_delay (Open click)
-    # while its retries are spaced by unlock_search_interval. Legacy caveat: legacy mode's real
-    # idle click is then followed by the verification drag with no settle.
+    # 0: CHECK_NEW_LEVEL's idle click is a no-op, so this would be pure dead time, and
+    # WAIT_FOR_UNLOCK's dialog settle is carried by level_transition.settle_delay (Open click)
+    # while its retries are spaced by unlock_search_interval.
     focus_settle_delay: float = 0.0
     # v1's STATE_DELAY: the settle after a completed upgrade-station hold's idle click and after
     # the stats-panel button click. Operator anchor: exactly 0.0 (as in v1; still stop-aware).
@@ -328,14 +324,16 @@ class ClickTargetConfig:
     new_level_button_pos: Point = (30, 740)
     level_transition_pos: Point = (180, 550)
 
+
 @dataclass(frozen=True, slots=True)
 class StatsUpgradeConfig:
-    # Operator pins: a 1.5 s burst with a 16 ms pause between taps.
+    # Operator pins: a 5 s burst cap (f876184; early_stop ends it once the button reads spent)
+    # with a 16 ms pause between taps.
     click_duration: float = 5
     click_delay: float = 0.016
     # Added dwell only: native input still sends separate ordered press/release events. 0: a 0 ms
     # press registered (6/6 live taps), and throughput (taps per burst), not response latency, is
-    # what counts here, so no dwell gets the most taps into the pinned 1.5 s.
+    # what counts here, so no dwell gets the most taps into the burst.
     mouse_down_duration: float = 0.0
     mouse_up_duration: float = 0.0
     # A deadline, not a sleep: the poll returns the moment the panel is ready (203-247 ms, n=16).
@@ -417,8 +415,8 @@ class LevelTransitionConfig:
     # unrelated upgrade-station fix): one down-drag "verification scroll" performed before the
     # very first new-level red-icon rescan, forcing a fresh render before trusting a miss. Kept
     # here rather than on ScrollConfig by deliberate decision, despite overlapping defaults —
-    # ScrollConfig is independently used by the oscillating FIND_RED_ICONS/OPEN_BOXES/
-    # UPGRADE_STATS scroll and must not be conflated with this one-shot verification step. Origin
+    # ScrollConfig drives the station search's camera sweep and must not be conflated with this
+    # one-shot verification step. Origin
     # point reuses click_targets.scroll_start_pos; only distance/duration/settle timing are here.
     verification_scroll_distance: int = 200
     # Same reliable drag as ScrollConfig.duration (0.2 s moved 28/28; 0.0 s 0/4, 0.1 s 3/4; a drag
@@ -455,24 +453,10 @@ class ScrollConfig:
     # drags (9 of 12 at interval 0.034). Settle 0.3 costs ~20 ms per scroll over 0.15 and doubles
     # the allowance to 72 samples (3.6 s of waits, 6 x the slowest rest), since the camera is rarely
     # at rest before 0.5 s anyway. Pause 0.05 >= interval, so the first still pair starts at the
-    # pause. The settle is also the anchor re-check pause in strategy FIND_RED_ICONS.
-    # Legacy caveat (strategy.enabled False): the legacy scroll waits only settle + pause (0.35 s)
-    # before the box scan, while the camera may move for up to 0.6 s.
+    # pause. The settle is also the anchor re-check pause in FIND_RED_ICONS.
     interval_pause: float = 0.05
     post_scroll_settle: float = 0.3
     duration: float = 0.2
-    # Stall alert: after this many completed scrolls in a row with no box opened, upgrade held,
-    # stats upgrade or level completed, log a WARNING and probe box detection on the next scan.
-    # 150 idle passes is ~7 min in the no-work loop (FIND, UPGRADE_STATS, OPEN, SCROLL, OPEN:
-    # ~3.0 s per scroll with these timings); the Sep 8-25 logs held 12 idle-scroll stalls
-    # of >= 5 min (10 of them >= 9 min, longest 5.3 h) in which the bot logged nothing.
-    # Repeats every multiple. 0 disables.
-    stall_scrolls_before_alert: int = 150
-    # Early, log-only probe: once per idle streak, at this many completed scrolls (~1.5 min), one
-    # INFO line says what box AND red-icon detection saw on the next scan. It never alerts. The
-    # 150-scroll alert can't name a stall that is stopped by hand sooner (Oct 9: stopped at ~110
-    # scrolls, so no probe data existed); healthy streaks of this length are ~3 a day. 0 disables.
-    stall_probe_scrolls: int = 30
 
 
 @dataclass(frozen=True, slots=True)
@@ -628,22 +612,28 @@ class ForbiddenZoneConfig:
 @dataclass(frozen=True, slots=True)
 class StrategyConfig:
     # MAX/non-MAX and station positions validated with the recorded 360x780 fixtures.
-    enabled: bool = True
     calibrated: bool = True
     camera_edge_checks_first: bool = False
     max_templates: tuple[str, ...] = ("stationMax", "stationMaxSmall", "stationMaxMedium")
     locked_template: str = "stationLocked"
     locked_threshold: float = 0.975  # native cash-gap controls score as low as 0.97576
-    locked_price_hsv: HsvGate = HsvGate((
-        HsvRange((0, 180, 150), (10, 255, 255)),
-        HsvRange((170, 180, 150), (179, 255, 255)),
-    ), 0.01)
+    locked_price_hsv: HsvGate = HsvGate(
+        (
+            HsvRange((0, 180, 150), (10, 255, 255)),
+            HsvRange((170, 180, 150), (179, 255, 255)),
+        ),
+        0.01,
+    )
     panel_template: str = "stationPanel"
     unlock_panel_template: str = "stationUnlockPanel"
     marker_templates: tuple[str, ...] = (
-        "stationMarkerWide", "stationMarkerTall", "stationMarkerSquare", "stationMarkerFlat",
+        "stationMarkerWide",
+        "stationMarkerTall",
+        "stationMarkerSquare",
+        "stationMarkerFlat",
         # ponytail: Coffee is the calibrated built landmark; add other foods after capture.
-        "stationBuiltCoffee", "stationBuiltCoffeeMachine",
+        "stationBuiltCoffee",
+        "stationBuiltCoffeeMachine",
     )
     marker_threshold: float = 0.83
     restaurant_template: str = "restaurantStart"
@@ -678,7 +668,7 @@ class StrategyConfig:
     # the station at its stored point (dead reckoning: a cash-gated first station shows no arrow to
     # re-detect), so the two counts must bring the camera back to about the same view; tune them
     # against a measured round trip. 0 down picks the second from the first station's own view.
-    first_detour_scrolls_down: int = 2 
+    first_detour_scrolls_down: int = 2
     first_detour_scrolls_up: int = 2
     # Station panels opened on one station before switching to the other (the owner's "one visit
     # each"). A visit is a panel that opened (MAX, affordable or greyed), not an ignored tap.

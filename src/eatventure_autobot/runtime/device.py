@@ -30,8 +30,12 @@ def _scrcpy_device(process_id: int) -> str | None:
     try:
         if process_id <= 0 or (process / "exe").resolve(strict=True).name != "scrcpy":
             return None
-        children = {child for task in (process / "task").glob("*/children")
-                    for child in task.read_text().split() if child.isdecimal()}
+        children = {
+            child
+            for task in (process / "task").glob("*/children")
+            for child in task.read_text().split()
+            if child.isdecimal()
+        }
     except OSError:
         return None
     devices = set()
@@ -40,13 +44,23 @@ def _scrcpy_device(process_id: int) -> str | None:
             child_path = _PROC_ROOT / child
             if (child_path / "exe").resolve(strict=True).name != "adb":
                 continue
-            arguments = (child_path / "cmdline").read_bytes().decode(
-                errors="surrogateescape").rstrip("\0").split("\0")
+            arguments = (
+                (child_path / "cmdline")
+                .read_bytes()
+                .decode(errors="surrogateescape")
+                .rstrip("\0")
+                .split("\0")
+            )
         except OSError:
             continue
-        if (len(arguments) >= 8 and arguments[1] == "-s" and arguments[3] == "shell"
-                and "app_process" in arguments and "com.genymobile.scrcpy.Server" in arguments
-                and not {"control=false", "video=false", "video_source=camera"} & set(arguments)):
+        if (
+            len(arguments) >= 8
+            and arguments[1] == "-s"
+            and arguments[3] == "shell"
+            and "app_process" in arguments
+            and "com.genymobile.scrcpy.Server" in arguments
+            and not {"control=false", "video=false", "video_source=camera"} & set(arguments)
+        ):
             devices.add(arguments[2])
     return next(iter(devices)) if len(devices) == 1 else None
 
@@ -82,10 +96,16 @@ class DeviceLink:
 
     def mirror_bound(self) -> bool:
         if self._external_mirror_pid is not None:
-            return (self.identity is not None and self._external_mirror_identity == self.identity
-                    and _scrcpy_device(self._external_mirror_pid) == self.identity.serial)
-        return (self._mirror is not None and self._mirror.poll() is None
-                and self._mirror_identity == self.identity)
+            return (
+                self.identity is not None
+                and self._external_mirror_identity == self.identity
+                and _scrcpy_device(self._external_mirror_pid) == self.identity.serial
+            )
+        return (
+            self._mirror is not None
+            and self._mirror.poll() is None
+            and self._mirror_identity == self.identity
+        )
 
     @property
     def mirror_pid(self) -> int | None:
@@ -96,11 +116,15 @@ class DeviceLink:
     def bind_existing_mirror(self, windows: list[tuple[int, bool]]) -> int | None:
         if self.identity is None:
             return None
-        owned_pid = (self._mirror.pid if self._mirror is not None
-                     and self._mirror.poll() is None else None)
-        verified = {process_id: active for process_id, active in windows
-                    if (process_id == owned_pid and self._mirror_identity == self.identity)
-                    or _scrcpy_device(process_id) == self.identity.serial}
+        owned_pid = (
+            self._mirror.pid if self._mirror is not None and self._mirror.poll() is None else None
+        )
+        verified = {
+            process_id: active
+            for process_id, active in windows
+            if (process_id == owned_pid and self._mirror_identity == self.identity)
+            or _scrcpy_device(process_id) == self.identity.serial
+        }
         # Prefer the user's mirror over a still-open mirror from an earlier bot session.
         candidates = {pid: active for pid, active in verified.items() if pid != owned_pid}
         candidates = candidates or verified
@@ -113,8 +137,12 @@ class DeviceLink:
         process_id = next(iter(candidates))
         self._external_mirror_pid = None if process_id == owned_pid else process_id
         self._external_mirror_identity = self.identity if process_id != owned_pid else None
-        logger.info("Bound %s scrcpy pid=%d to selected device %s",
-                    "managed" if process_id == owned_pid else "external", process_id, self.serial)
+        logger.info(
+            "Bound %s scrcpy pid=%d to selected device %s",
+            "managed" if process_id == owned_pid else "external",
+            process_id,
+            self.serial,
+        )
         return process_id
 
     def select_device(self) -> bool:
@@ -137,8 +165,9 @@ class DeviceLink:
         for line in output.splitlines():
             parts = line.split()
             if len(parts) >= 2 and parts[1] == "device":
-                transport = next((p.split(":", 1)[1] for p in parts[2:]
-                                  if p.startswith("transport_id:")), "")
+                transport = next(
+                    (p.split(":", 1)[1] for p in parts[2:] if p.startswith("transport_id:")), ""
+                )
                 devices.append(DeviceIdentity(parts[0], transport))
         return devices
 
@@ -153,35 +182,46 @@ class DeviceLink:
         same = [device for device in devices if device.serial == self.identity.serial]
         if len(same) != 1:
             return False
-        logger.warning("Device %s moved to adb transport %s; rebinding",
-                       same[0].serial, same[0].transport_id)
+        logger.warning(
+            "Device %s moved to adb transport %s; rebinding", same[0].serial, same[0].transport_id
+        )
         self.identity = same[0]
         return True
 
-    def restart_mirror(self, title: str, width: int, height: int,
-                       cancelled: threading.Event) -> bool:
+    def restart_mirror(
+        self, title: str, width: int, height: int, cancelled: threading.Event
+    ) -> bool:
         """Only terminate the process we launched. Never kill the shared adb server."""
         if cancelled.is_set() or not self.connected():
             return False
         self._external_mirror_pid = None
         self._external_mirror_identity = None
-        if self._mirror is not None and self._mirror.poll() is None:
-            self._mirror.terminate()
-            try:
-                self._mirror.wait(timeout=self._config.command_timeout)
-            except subprocess.TimeoutExpired:
-                self._mirror.kill()
-                self._mirror.wait(timeout=self._config.command_timeout)
+        self._stop_owned_mirror()
         if cancelled.is_set():
             return False
         try:
-            self._mirror = subprocess.Popen([
-                self._config.scrcpy_path, "--serial", str(self.serial), "--window-title", title,
-                f"--window-width={width}", f"--window-height={height}", "--no-audio",
-                "--video-buffer=0", "--video-bit-rate=12M", "--max-size=1024",
-                "--video-codec=h264", "--max-fps=144", "--stay-awake",
-                "--always-on-top", "--turn-screen-off",
-            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._mirror = subprocess.Popen(
+                [
+                    self._config.scrcpy_path,
+                    "--serial",
+                    str(self.serial),
+                    "--window-title",
+                    title,
+                    f"--window-width={width}",
+                    f"--window-height={height}",
+                    "--no-audio",
+                    "--video-buffer=0",
+                    "--video-bit-rate=12M",
+                    "--max-size=1024",
+                    "--video-codec=h264",
+                    "--max-fps=144",
+                    "--stay-awake",
+                    "--always-on-top",
+                    "--turn-screen-off",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
             self._mirror_identity = self.identity
         except OSError:
             logger.exception("Could not start selected-device scrcpy")
@@ -189,13 +229,27 @@ class DeviceLink:
         return True
 
     def close(self) -> None:
-        if self._mirror is not None and self._mirror.poll() is None:
-            self._mirror.terminate()
-            try:
-                self._mirror.wait(timeout=self._config.command_timeout)
-            except subprocess.TimeoutExpired:
-                self._mirror.kill()
-                self._mirror.wait(timeout=self._config.command_timeout)
+        self._stop_owned_mirror()
+
+    def _stop_owned_mirror(self) -> None:
+        """End the scrcpy this link started (never the shared adb server). One that outlives its
+        kill is logged and left to the OS, not raised out of a restart or a shutdown."""
+        mirror = self._mirror
+        if mirror is None or mirror.poll() is not None:
+            return
+        mirror.terminate()
+        if self._exited(mirror):
+            return
+        mirror.kill()
+        if not self._exited(mirror):
+            logger.error("scrcpy pid=%s did not exit after kill", mirror.pid)
+
+    def _exited(self, mirror: subprocess.Popen[bytes]) -> bool:
+        try:
+            mirror.wait(timeout=self._config.command_timeout)
+        except subprocess.TimeoutExpired:
+            return False
+        return True
 
     def _adb(self, *args: str) -> list[str]:
         if self.serial is None:
@@ -207,8 +261,9 @@ class DeviceLink:
         launch. Ambiguity turns both off rather than guess."""
         if self.serial is None and not self.select_device():
             return False
-        code, output = self._run(self._adb("shell", "pm", "list", "packages"),
-                                 self._config.command_timeout)
+        code, output = self._run(
+            self._adb("shell", "pm", "list", "packages"), self._config.command_timeout
+        )
         if code != 0:
             logger.error(
                 "Android focus check and crash recovery off: "
@@ -233,8 +288,11 @@ class DeviceLink:
             )
             return False
         if not _PACKAGE_NAME.fullmatch(found[0]):
-            logger.error("Android focus check and crash recovery off: %r is not a valid Android "
-                         "package name", found[0])
+            logger.error(
+                "Android focus check and crash recovery off: %r is not a valid Android "
+                "package name",
+                found[0],
+            )
             return False
         self.package = found[0]
         logger.info("Android focus check armed for package %s", self.package)
@@ -249,12 +307,14 @@ class DeviceLink:
         Called by the poll thread and the bot thread; a race costs at most a repeated log line."""
         if self.package is None or self.serial is None:
             return None
-        code, output = self._run(self._adb("shell", "dumpsys", "window", "displays"),
-                                 self._config.command_timeout)
+        code, output = self._run(
+            self._adb("shell", "dumpsys", "window", "displays"), self._config.command_timeout
+        )
         # Older display dumps omit this field.
         if code == 0 and "mCurrentFocus=" not in output:
-            code, output = self._run(self._adb("shell", "dumpsys", "window"),
-                                     self._config.command_timeout)
+            code, output = self._run(
+                self._adb("shell", "dumpsys", "window"), self._config.command_timeout
+            )
         # Every focus line, null and multi-display ones included: a second display's line made the
         # old exactly-one-line verdict False while the game was in front.
         focused = [line.strip() for line in output.splitlines() if "mCurrentFocus=" in line]
@@ -272,8 +332,9 @@ class DeviceLink:
         if self.package is None or self.serial is None:
             return False
         code, output = self._run(
-            self._adb("shell", "monkey", "-p", self.package,
-                      "-c", "android.intent.category.LAUNCHER", "1"),
+            self._adb(
+                "shell", "monkey", "-p", self.package, "-c", "android.intent.category.LAUNCHER", "1"
+            ),
             self._config.command_timeout,
         )
         if code:

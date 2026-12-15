@@ -75,15 +75,26 @@ def build_bot(config: BotConfig) -> EatventureBot:
         fingerprint = _config_fingerprint(config)
         identity, revision = candidate_identity(config, fingerprint)
         progress = ProgressLedger(
-            config.paths.logs_dir / "progress.json", identity, revision=revision,
-            config=fingerprint, loadout=config.measurement.loadout,
+            config.paths.logs_dir / "progress.json",
+            identity,
+            revision=revision,
+            config=fingerprint,
+            loadout=config.measurement.loadout,
             candidate=config.measurement.candidate,
         )
         rollback.callback(progress.close)
         notifier = create_notifier(config.telegram)
         rollback.callback(notifier.close)
-        bot = EatventureBot(config, vision, input_controller, notifier, stop_event,
-                            device_link=link, desktop_notifier=notify_desktop, progress=progress)
+        bot = EatventureBot(
+            config,
+            vision,
+            input_controller,
+            notifier,
+            stop_event,
+            device_link=link,
+            desktop_notifier=notify_desktop,
+            progress=progress,
+        )
         rollback.pop_all()
         return bot
 

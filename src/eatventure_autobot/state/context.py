@@ -1,8 +1,6 @@
 """Mutable per-run flow bookkeeping threaded through the pure transition functions in
-transitions.py. Every field and every reset below is transcribed from a verified read of both
-source repos' bot.py — in particular reset_search_cycle() clears strictly less than it looks like
-it should (it does NOT clear work_done, red_icons, or the upgrade flags; only stop() does that,
-via reset_run)."""
+transitions.py. reset_search_cycle() clears strictly less than it looks like it should (it does NOT
+clear work_done, red_icons, or the upgrade flags; only stop() does that, via reset_run)."""
 
 from collections import deque
 from dataclasses import dataclass, field
@@ -10,9 +8,8 @@ from dataclasses import dataclass, field
 from eatventure_autobot.domain.state import DetourRole, GameplayPhase, NewLevelRoute, StationPanel
 from eatventure_autobot.domain.types import BoundingBox, MatchCandidate, Point
 
-# Verified from both repos' red-icon priority bookkeeping: remember at most 24 productive rows,
-# treat rows within 12px as the same row when recording, and within 50px as "near" when ranking.
-REMEMBERED_ROW_LIMIT = 24
+# Station picking (transitions.strategy_target): points within 12 px are one station, rows within
+# 50 px are one row.
 ROW_DEDUPE_DISTANCE = 12
 ROW_PROXIMITY_DISTANCE = 50
 
@@ -80,9 +77,6 @@ class FlowContext:
     city_seen: bool = False
     red_icons: list[MatchCandidate] = field(default_factory=list)
     current_red_icon_index: int = 0
-    successful_red_icon_rows: deque[int] = field(
-        default_factory=lambda: deque(maxlen=REMEMBERED_ROW_LIMIT)
-    )
 
     cycle_counter: int = 0
     consecutive_failed_upgrade_searches: int = 0
@@ -90,12 +84,9 @@ class FlowContext:
     upgrade_station_pos: Point | None = None
     upgrade_found_in_cycle: bool = False
     work_done: bool = False
-    # Box-opening passes since the last scroll, completed hold or search-cycle reset: the counter
-    # behind the OPEN_BOXES dead-loop guard (see decide_open_boxes).
+    # Box-opening passes since the last completed hold or search-cycle reset: the counter behind
+    # the OPEN_BOXES dead-loop guard (see decide_open_boxes).
     box_only_passes: int = 0
-    # Completed scrolls since the last real progress (box opened, hold completed, stats upgrade,
-    # level completed): the counter behind the stall alert (see EatventureBot._maybe_alert_stall).
-    idle_scrolls: int = 0
 
     new_level_red_icon_verified: bool = False
     wait_for_unlock_attempts: int = 0
@@ -130,7 +121,6 @@ class FlowContext:
     stats_unk_stops: int = 0
     stats_rescued: int = 0
     post_scroll_boxes: int = 0
-    stall_alerts: int = 0  # times the idle-scroll stall alert fired
     # CHECK_UNLOCK entries whose `unlock` click landed (sizes the unlock_settle_delay after it).
     check_unlock_clicks: int = 0
     # Milliseconds between consecutive OPEN_BOXES captures (the last 500): the time crates, which
@@ -189,23 +179,9 @@ class FlowContext:
     # of the read, viewport). HOLD takes it as its first verification round.
     upgrade_read: tuple[Point, float, int] | None = None
 
-    oscillation_cycle_index: int = 1
-    oscillation_leg_direction: int = 1
-    oscillation_leg_progress: int = 0
-
     # How many consecutive times the flow has re-entered the current state. Owned by the
     # orchestration loop (reset on any real state change), read by the attempt-loop states.
     state_attempt: int = 1
-
-    def remember_successful_red_icon_row(self, y: int) -> None:
-        """Records a row that produced a real upgrade so later scans revisit it first. Rows within
-        ROW_DEDUPE_DISTANCE of an already-remembered one are treated as the same row."""
-        y = int(y)
-        if any(
-            abs(existing - y) < ROW_DEDUPE_DISTANCE for existing in self.successful_red_icon_rows
-        ):
-            return
-        self.successful_red_icon_rows.append(y)
 
     def restart_camera_search(self) -> None:
         """A new bounded camera search: fresh gesture budget, sweep start and edge evidence."""
@@ -236,7 +212,6 @@ class FlowContext:
         self.max_forgotten += len(self.maxed_positions)
         self.maxed_positions.clear()
         self.upgrade_station_pos = None
-        self.successful_red_icon_rows.clear()
 
     def reset_search_cycle(self) -> None:
         """Verified transcription of _reset_search_cycle(): the search-flow reset only. It
@@ -246,9 +221,6 @@ class FlowContext:
         so there is no verified source behavior that needs it cleared here."""
         self.cycle_counter = 0
         self.wait_for_unlock_attempts = 0
-        self.oscillation_cycle_index = 1
-        self.oscillation_leg_direction = 1
-        self.oscillation_leg_progress = 0
         self.new_level_red_icon_verified = False
         self.box_only_passes = 0
         self.stats_from_find = False
@@ -256,10 +228,9 @@ class FlowContext:
 
     def reset_run(self) -> None:
         """The fuller reset applied when the bot stops, matching v1's stop(). Deliberately leaves
-        upgrade_station_counter (the stats cadence), successful_red_icon_rows and
-        total_levels_completed alone: v1 carries all three across a stop/restart. The
-        metrics tallies (holds_completed, boxes_opened_total, box_guard_trips, stall_alerts) are
-        v2-only and persist likewise; idle_scrolls (a streak, not a tally) is cleared."""
+        upgrade_station_counter (the stats cadence) and total_levels_completed alone: v1 carries
+        both across a stop/restart. The metrics tallies (holds_completed, boxes_opened_total,
+        box_guard_trips) are v2-only and persist likewise."""
         self.reset_search_cycle()
         self.red_icons = []
         self.current_red_icon_index = 0
@@ -269,23 +240,6 @@ class FlowContext:
         self.consecutive_failed_upgrade_searches = 0
         self.strategy_unknown_panels = 0
         self.strategy_fresh_entry = 0
-        self.idle_scrolls = 0
         self.state_attempt = 1
         self.waiting_panel = None
         self.upgrade_read = None
-
-    def advance_oscillation(self, increment_step: int, max_cycles: int) -> None:
-        """Verified transcription of _advance_oscillation_progress(): each cycle walks a growing
-        number of legs in one direction, flips direction, then widens the sweep."""
-        target_steps = max(1, self.oscillation_cycle_index * increment_step)
-        self.oscillation_leg_progress += 1
-        if self.oscillation_leg_progress < target_steps:
-            return
-        self.oscillation_leg_progress = 0
-        if self.oscillation_leg_direction > 0:
-            self.oscillation_leg_direction = -1
-            return
-        self.oscillation_leg_direction = 1
-        self.oscillation_cycle_index += 1
-        if self.oscillation_cycle_index > max_cycles:
-            self.oscillation_cycle_index = 1

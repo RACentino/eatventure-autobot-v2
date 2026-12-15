@@ -47,8 +47,12 @@ def _validate_numbers(config: BotConfig) -> None:
             value = getattr(values, item.name)
             integral = item.type is int
             allowed = (int,) if integral else (int, float)
-            if (isinstance(value, bool) or not isinstance(value, allowed)
-                    or not isfinite(value) or value < 0):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, allowed)
+                or not isfinite(value)
+                or value < 0
+            ):
                 kind = "an integer" if integral else "a finite number"
                 raise ConfigError(f"{section.name}.{item.name} must be {kind} >= 0, got {value!r}")
 
@@ -120,9 +124,7 @@ def validate_input_timing(config: InputTimingConfig) -> None:
 
 def validate_flow_timing(config: FlowTimingConfig) -> None:
     if config.upgrades_before_stats < 1:
-        raise ConfigError(
-            f"upgrades_before_stats must be >= 1, got {config.upgrades_before_stats}"
-        )
+        raise ConfigError(f"upgrades_before_stats must be >= 1, got {config.upgrades_before_stats}")
 
 
 def validate_capture_regions(config: CaptureRegionConfig) -> None:
@@ -213,7 +215,7 @@ def _validate_strategy(config: StrategyConfig) -> None:
         raise ConfigError("strategy.first_detour_visits must be >= 1")
     if config.first_detour_fallback_seconds <= 0:
         raise ConfigError("strategy.first_detour_fallback_seconds must be > 0")
-    if config.enabled and not config.calibrated:
+    if not config.calibrated:
         raise ConfigError("Strategy requires supervised MAX/non-MAX fixture calibration")
 
 
@@ -238,8 +240,6 @@ def validate_bot_config(config: BotConfig) -> None:
     validate_resume(config.resume)
     validate_close_button(config.close_button, config.thresholds.close_button)
     _validate_strategy(config.strategy)
-    if config.measurement.candidate and not config.strategy.enabled:
-        raise ConfigError("Candidate milestones require the calibrated strategy")
     if not config.measurement.loadout.strip():
         raise ConfigError("measurement.loadout must describe the loadout or say unknown")
     _validate_retry_budgets(config)

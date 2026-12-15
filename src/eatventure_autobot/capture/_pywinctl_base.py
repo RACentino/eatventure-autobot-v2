@@ -94,9 +94,11 @@ class PyWinCtlWindowCapture(ABC):
 
     def mirror_windows(self) -> list[tuple[int, bool]]:
         try:
-            return [(process_id, self._is_active(window))
-                    for window in pywinctl.getAllWindows() or []
-                    if self._is_alive(window) and (process_id := self._process_id(window))]
+            return [
+                (process_id, self._is_active(window))
+                for window in pywinctl.getAllWindows() or []
+                if self._is_alive(window) and (process_id := self._process_id(window))
+            ]
         except Exception as exc:
             raise CaptureError(f"Cannot discover scrcpy windows: {exc}") from exc
 
@@ -176,9 +178,11 @@ class PyWinCtlWindowCapture(ABC):
                 self.ensure_window()
             except CaptureError:
                 return False
-            matches = (self._process_id(self._window) == self._window_pid
-                       if self._window_pid is not None
-                       else self._window_title(self._window) == self._title)
+            matches = (
+                self._process_id(self._window) == self._window_pid
+                if self._window_pid is not None
+                else self._window_title(self._window) == self._title
+            )
             return matches and self._is_active(self._window)
 
     def describe_environment(self) -> str:
@@ -243,13 +247,18 @@ class PyWinCtlWindowCapture(ABC):
             return False
 
     def _live_windows(self) -> list[Any]:
-        windows = (pywinctl.getAllWindows() if self._window_pid is not None
-                   else pywinctl.getWindowsWithTitle(self._title))
+        windows = (
+            pywinctl.getAllWindows()
+            if self._window_pid is not None
+            else pywinctl.getWindowsWithTitle(self._title)
+        )
         return [
             window
             for window in windows or []
-            if self._is_alive(window) and (
-                self._process_id(window) == self._window_pid if self._window_pid is not None
+            if self._is_alive(window)
+            and (
+                self._process_id(window) == self._window_pid
+                if self._window_pid is not None
                 else self._window_title(window) == self._title
             )
         ]

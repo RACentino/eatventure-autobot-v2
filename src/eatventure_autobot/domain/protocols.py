@@ -10,7 +10,6 @@ from eatventure_autobot.domain.types import (
     MatchCandidate,
     MatchResult,
     Point,
-    TemplateExplanation,
     WindowBounds,
     Zone,
 )
@@ -55,8 +54,6 @@ class InputController(Protocol):
         delay: float | None = None,
         check_forbidden: bool = True,
     ) -> bool: ...
-
-    def precise_click(self, x: int, y: int, relative: bool = True) -> bool: ...
 
     def spam_click_at(
         self,
@@ -112,12 +109,9 @@ class TemplateMatcher(Protocol):
         threshold: float,
         hsv_gate: HsvGate | None = None,
         search_region: BoundingBox | None = None,
-        *, reject_by_red: bool = False,
+        *,
+        reject_by_red: bool = False,
     ) -> MatchResult: ...
-
-    def explain_template(
-        self, frame: np.ndarray, template_name: str, hsv_gate: HsvGate | None = None
-    ) -> TemplateExplanation | None: ...
 
     def find_template_candidates(
         self,

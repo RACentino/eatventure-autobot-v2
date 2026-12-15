@@ -67,7 +67,8 @@ FLOW_REVISION = (
     "confirmed-station-reframe-v2; panel-header-pass-v1; waiting-panel-reread-v1; "
     "verify-reuses-read-v1; stats-close-in-handler-v1; idle-tap-reuses-frame-v1; "
     "popup-fresh-hold-and-vision-throughput-v1; stats-stop-needs-grey-v1; "
-    "game-away-relaunch-v1; every-phase-icon-gate-v2; scroll-config-sweep-everywhere-v1"
+    "game-away-relaunch-v1; every-phase-icon-gate-v2; scroll-config-sweep-everywhere-v1; "
+    "open-button-arrival-v1"
 )
 
 
@@ -141,8 +142,8 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
         self._handlers = self._state_handlers()
 
     def _init_telemetry(self, config: BotConfig) -> None:
-        """What the bot only reports or throttles on: the metrics tallies, the stall-probe
-        pictures and the red-X rule's bookkeeping (_TelemetryMixin, _PopupMixin)."""
+        """What the bot only reports or throttles on: the metrics tallies, the scan pictures behind
+        frame_delta_5m and the red-X rule's bookkeeping (_TelemetryMixin, _PopupMixin)."""
         # ponytail: cumulative since process start, no rolling window; subtract consecutive
         # metrics lines for a per-period rate. Upgrade path: a windowed deque if that gets tedious.
         self._config_fingerprint = _config_fingerprint(config)
@@ -160,23 +161,8 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
         # dead-loop guard trips so a UI-fixed stuck target (same coordinates every pass) and a
         # weak-match false positive (low confidence) are both visible in bot.log.
         self._recent_box_clicks: deque[tuple[int, int, float]] = deque(maxlen=8)
-        # Stall alert (see _maybe_alert_stall): when the idle streak began, and whether the next
-        # OPEN_BOXES scan should log what box detection actually saw.
-        self._idle_started_at = 0.0
-        self._stall_probe_pending = False
-        self._last_probe_thumb: np.ndarray | None = None
-        # Early probe (see _maybe_alert_stall): armed once per idle streak and logged on the next
-        # OPEN_BOXES scan. _scan_delta is how far that scan's picture is from the previous scan's
-        # (taken before the last drag): near the animation-only level means the drag moved nothing.
-        self._early_probe_pending = False
-        self._scan_delta: float | None = None
-        # Stall-probe pictures: thumbnail of the first OPEN_BOXES scan of the current idle streak
-        # (the "before" picture), the latest scan, and the one at the previous metrics line. They
-        # feed the probes and the frame_delta_5m metric only.
-        self._streak_thumb: np.ndarray | None = None
-        # Armed by the first landed scroll of an idle streak (_maybe_alert_stall); the next
-        # OPEN_BOXES scan takes the "before" picture and disarms it, whatever else happened between.
-        self._streak_anchor_pending = False
+        # Thumbnails of the latest OPEN_BOXES scan and of the one at the previous metrics line:
+        # they feed the frame_delta_5m metric only.
         self._latest_thumb: np.ndarray | None = None
         self._metrics_thumb: np.ndarray | None = None
         # Red-X rule (see _dismiss_popup): where the last X was tapped and how many times in a row,
@@ -316,9 +302,11 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
         with self._step_lock:
             if self.running:
                 return True
-            if not report and (self._manual_stop_requested.is_set() or self.pause_reason in (
-                PauseReason.MANUAL, PauseReason.DISCONNECTED, PauseReason.ERROR
-            )):
+            if not report and (
+                self._manual_stop_requested.is_set()
+                or self.pause_reason
+                in (PauseReason.MANUAL, PauseReason.DISCONNECTED, PauseReason.ERROR)
+            ):
                 return False
             if report:
                 self._manual_stop_requested.clear()
@@ -439,8 +427,10 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
             else:
                 logger.error("Stopping bot: %s", exc)
             self._report_self_stop(str(exc))
-            if (not self._manual_stop_requested.is_set()
-                    and self.pause_reason != PauseReason.DISCONNECTED):
+            if (
+                not self._manual_stop_requested.is_set()
+                and self.pause_reason != PauseReason.DISCONNECTED
+            ):
                 self.pause_reason = PauseReason.RECOVERY
             self.stop()
             self._arm_resume(str(exc))
@@ -460,7 +450,7 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
     def _run_state_handler(self, observed: np.ndarray | None = None) -> bool:
         previous_state = self.state
         started = time.monotonic()
-        self._asset_frame = observed if self._config.strategy.enabled else None
+        self._asset_frame = observed
         try:
             next_state = self._handlers[previous_state]()
         except _StationSearchReset as exc:
@@ -512,8 +502,10 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
         self._crash_holds = holds
         if self._crash_streak < _CRASH_LIMIT:
             return True
-        logger.error("%d unexpected failures with no completed hold between them; staying stopped",
-                     self._crash_streak)
+        logger.error(
+            "%d unexpected failures with no completed hold between them; staying stopped",
+            self._crash_streak,
+        )
         return False
 
     def _reset_station_search(self) -> None:
@@ -537,9 +529,13 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
         snapshot = self._device_snapshot
         # Only a running bot reads the background result: stopped paths (resume) keep the inline
         # check, so nothing acts on a pre-stop reading.
-        if (not force and snapshot is not None and self.running
-                and self._config.device.background_device_poll
-                and time.monotonic() - snapshot[1] <= _DEVICE_SNAPSHOT_MAX_AGE):
+        if (
+            not force
+            and snapshot is not None
+            and self.running
+            and self._config.device.background_device_poll
+            and time.monotonic() - snapshot[1] <= _DEVICE_SNAPSHOT_MAX_AGE
+        ):
             connected = snapshot[0]
         else:
             connected = self._device_link.connected()
@@ -561,15 +557,23 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
         if not self._config.device.background_device_poll:
             return not self._device_available()
         snapshot = self._device_snapshot
-        return (snapshot is not None and not snapshot[0]
-                and time.monotonic() - snapshot[1] <= _DEVICE_SNAPSHOT_MAX_AGE)
+        return (
+            snapshot is not None
+            and not snapshot[0]
+            and time.monotonic() - snapshot[1] <= _DEVICE_SNAPSHOT_MAX_AGE
+        )
 
     def _start_device_poller(self) -> None:
-        if (self._device_link is None or not self._config.device.background_device_poll
-                or (self._device_poller is not None and self._device_poller.is_alive())):
+        if (
+            self._device_link is None
+            or not self._config.device.background_device_poll
+            or (self._device_poller is not None and self._device_poller.is_alive())
+        ):
             return
         self._device_poller = threading.Thread(
-            target=self._poll_device, name="device-poll", daemon=True,
+            target=self._poll_device,
+            name="device-poll",
+            daemon=True,
         )
         self._device_poller.start()
 
@@ -612,14 +616,20 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
         device = self._config.device
         link = self._device_link
         away = self._game_away_since
-        if (link is None or link.package is None or away is None or device.game_away_seconds <= 0
-                or self._clock() - away < device.game_away_seconds):
+        if (
+            link is None
+            or link.package is None
+            or away is None
+            or device.game_away_seconds <= 0
+            or self._clock() - away < device.game_away_seconds
+        ):
             return False
         self._game_away_since = None  # the next attempt needs a new full window
         if link.check_focus() is not False:  # back in front, or adb could not tell
             return False
-        logger.warning("Game not in front for %.0f s; launching %s",
-                       self._clock() - away, link.package)
+        logger.warning(
+            "Game not in front for %.0f s; launching %s", self._clock() - away, link.package
+        )
         self.context.game_launches += 1
         if not link.launch_game():
             return True
@@ -629,8 +639,11 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
             if not self._sleep(_FOCUS_POLL_SECONDS):
                 return True
         else:
-            logger.error("Game still not in front %.0f s after the launch; retrying after "
-                         "%.0f s away", device.command_timeout, device.game_away_seconds)
+            logger.error(
+                "Game still not in front %.0f s after the launch; retrying after %.0f s away",
+                device.command_timeout,
+                device.game_away_seconds,
+            )
             return True
         if not self._sleep(device.game_launch_settle_seconds):
             return True
@@ -638,8 +651,10 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
         self.context.invalidate_viewport()
         self.state = State.FIND_RED_ICONS
         self.context.state_attempt = 1
-        logger.info("Game back in front after a %.0f s settle; restarting the station search",
-                    device.game_launch_settle_seconds)
+        logger.info(
+            "Game back in front after a %.0f s settle; restarting the station search",
+            device.game_launch_settle_seconds,
+        )
         return True
 
     def _sleep(self, duration: float) -> bool:
@@ -648,17 +663,19 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
         return not self._stop_requested.wait(duration)
 
     def _click_idle(
-        self, exclude: BoundingBox | None = None, *, alternate: bool = False,
+        self,
+        exclude: BoundingBox | None = None,
+        *,
+        alternate: bool = False,
         frame: np.ndarray | None = None,
     ) -> bool:
-        """Tap neutral ground to dismiss whatever `exclude` bounds (a station panel). In strategy
-        mode: empty floor clear of the panel and of known stations, else beside the panel;
-        alternate=True skips the floor pick (that tap selected another station last time). `frame`:
-        a full-height read the caller just made with no input since; else one is captured."""
+        """Tap neutral ground to dismiss whatever `exclude` bounds (a station panel): empty floor
+        clear of the panel and of known stations, else beside the panel; alternate=True skips the
+        floor pick (that tap selected another station last time). `frame`: a full-height read the
+        caller just made with no input since; else one is captured. No `exclude`: nothing to
+        dismiss, so no tap."""
         if self._stop_requested.is_set():
             return False
-        if not self._config.strategy.enabled:
-            return self._click_legacy_idle(exclude)
         if not self._input.is_target_foreground():
             return False
         if exclude is None:
@@ -674,7 +691,9 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
         anchor = self.context.strategy_anchor
         occupied = tuple(self.context.maxed_positions) + (() if anchor is None else (anchor,))
         return self._vision.empty_world_point(
-            frame, exclude.expanded(_IDLE_PANEL_PADDING_PX), occupied,
+            frame,
+            exclude.expanded(_IDLE_PANEL_PADDING_PX),
+            occupied,
         )
 
     def _click_beside_panel(self, frame: np.ndarray) -> bool:
@@ -691,14 +710,6 @@ class EatventureBot(_TelemetryMixin, _PopupMixin, _ResumeMixin, _HandlersMixin):
             inside_window = 0 <= candidate[0] < window.width and 0 <= candidate[1] < window.height
             if inside_window and self._is_clickable(candidate) and not guarded.covers(candidate):
                 return self._input.click(*candidate)
-        return False
-
-    def _click_legacy_idle(self, exclude: BoundingBox | None) -> bool:
-        targets = self._config.click_targets
-        guarded = None if exclude is None else exclude.expanded(_IDLE_PANEL_PADDING_PX)
-        for position in (targets.idle_click_pos, targets.scroll_start_pos):
-            if guarded is None or not guarded.covers(position):
-                return self._input.click(*position)
         return False
 
     def _scrcpy_recovery(self, delay: float) -> bool:

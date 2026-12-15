@@ -36,8 +36,11 @@ def _finite_float(raw: str) -> float:
 
 
 def _seconds(value: object) -> bool:
-    return (isinstance(value, (int, float)) and not isinstance(value, bool)
-            and 0 <= value <= sys.float_info.max)
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and 0 <= value <= sys.float_info.max
+    )
 
 
 def _count(value: object) -> bool:
@@ -51,17 +54,26 @@ def _valid_record(record: Any) -> bool:
     durations = record.get("complete_city_active_s")
     samples = record.get("complete_city_samples", [])
     return (
-        _count(record.get("completions")) and _count(record.get("city_boundaries"))
-        and isinstance(seconds, dict) and all(_seconds(seconds.get(k)) for k in CATEGORIES)
-        and isinstance(days, dict) and all(_count(count) for count in days.values())
-        and isinstance(boosts, dict) and all(
-            isinstance(bucket, dict) and _count(bucket.get("completions"))
-            and _seconds(bucket.get("active")) and _seconds(bucket.get("recovery"))
+        _count(record.get("completions"))
+        and _count(record.get("city_boundaries"))
+        and isinstance(seconds, dict)
+        and all(_seconds(seconds.get(k)) for k in CATEGORIES)
+        and isinstance(days, dict)
+        and all(_count(count) for count in days.values())
+        and isinstance(boosts, dict)
+        and all(
+            isinstance(bucket, dict)
+            and _count(bucket.get("completions"))
+            and _seconds(bucket.get("active"))
+            and _seconds(bucket.get("recovery"))
             for bucket in boosts.values()
         )
-        and isinstance(durations, list) and all(_seconds(duration) for duration in durations)
-        and isinstance(samples, list) and all(
-            isinstance(sample, dict) and _seconds(sample.get("active_s"))
+        and isinstance(durations, list)
+        and all(_seconds(duration) for duration in durations)
+        and isinstance(samples, list)
+        and all(
+            isinstance(sample, dict)
+            and _seconds(sample.get("active_s"))
             and isinstance(sample.get("boost_active_s"), dict)
             and all(_seconds(value) for value in sample["boost_active_s"].values())
             for sample in samples
@@ -73,8 +85,15 @@ def candidate_identity(config: BotConfig, fingerprint: str) -> tuple[str, str]:
     root = config.paths.project_root
     digest = hashlib.sha256(fingerprint.encode())
     digest.update(f"{sys.implementation.name}:{sys.version}:{sys.platform}".encode())
-    for distribution in ("opencv-python", "numpy", "pynput", "requests", "PyWinCtl",
-                         "python-xlib", "mss"):
+    for distribution in (
+        "opencv-python",
+        "numpy",
+        "pynput",
+        "requests",
+        "PyWinCtl",
+        "python-xlib",
+        "mss",
+    ):
         try:
             installed = importlib.metadata.version(distribution)
         except importlib.metadata.PackageNotFoundError:
@@ -82,17 +101,20 @@ def candidate_identity(config: BotConfig, fingerprint: str) -> tuple[str, str]:
         digest.update(f"{distribution}=={installed}\n".encode())
     installed_package = root == Path(__file__).resolve().parents[1]
     sources = root.rglob("*.py") if installed_package else root.glob("src/**/*.py")
-    for path in sorted([*sources, *config.paths.assets_dir.glob("*.png"),
-                        root / "pyproject.toml"]):
+    for path in sorted([*sources, *config.paths.assets_dir.glob("*.png"), root / "pyproject.toml"]):
         if path.is_file():
             digest.update(os.path.relpath(path, root).encode())
             digest.update(path.read_bytes())
     if installed_package:
         return digest.hexdigest()[:20], importlib.metadata.version("eatventure-autobot")
     try:
-        result = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
-                                capture_output=True, text=True, check=False,
-                                timeout=_GIT_TIMEOUT_SECONDS)
+        result = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_GIT_TIMEOUT_SECONDS,
+        )
         revision = result.stdout.strip() if result.returncode == 0 else "unversioned"
     except (OSError, subprocess.SubprocessError):
         revision = "unversioned"
@@ -101,8 +123,15 @@ def candidate_identity(config: BotConfig, fingerprint: str) -> tuple[str, str]:
 
 class ProgressLedger:
     def __init__(
-        self, path: Path, identity: str, *, revision: str, config: str,
-        loadout: str, candidate: bool, clock: Callable[[], float] = time.monotonic,
+        self,
+        path: Path,
+        identity: str,
+        *,
+        revision: str,
+        config: str,
+        loadout: str,
+        candidate: bool,
+        clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
     ) -> None:
         self.path, self.identity = path, identity
@@ -124,16 +153,22 @@ class ProgressLedger:
                 msvcrt.locking(self._lock_file.fileno(), msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
+
                 fcntl.flock(self._lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             self._lock_file.close()
             raise RuntimeError(f"Another bot owns progress summary: {path}") from None
+        # Only this ledger writes these, and it holds the lock: any left over were cut short.
+        for leftover in path.parent.glob(f".{path.stem}-*.tmp"):
+            leftover.unlink(missing_ok=True)
         self.data: dict[str, Any] = {"version": 1, "candidates": {}}
         try:
             if path.exists():
                 try:
                     self.data = json.loads(
-                        path.read_text(), parse_float=_finite_float, parse_constant=_finite_float,
+                        path.read_text(),
+                        parse_float=_finite_float,
+                        parse_constant=_finite_float,
                     )
                 except ValueError as exc:
                     raise ValueError(f"Invalid progress summary: {path} ({exc})") from exc
@@ -141,12 +176,22 @@ class ProgressLedger:
         except Exception:
             self._lock_file.close()
             raise
-        self.record = self.data["candidates"].setdefault(identity, {
-            "revision": revision, "config": config, "loadout": loadout, "candidate": candidate,
-            "seconds": dict.fromkeys(CATEGORIES, 0.0), "completions": 0, "days": {},
-            "boosts": {}, "city_boundaries": 0, "last_city_active_s": None,
-            "complete_city_active_s": [],
-        })
+        self.record = self.data["candidates"].setdefault(
+            identity,
+            {
+                "revision": revision,
+                "config": config,
+                "loadout": loadout,
+                "candidate": candidate,
+                "seconds": dict.fromkeys(CATEGORIES, 0.0),
+                "completions": 0,
+                "days": {},
+                "boosts": {},
+                "city_boundaries": 0,
+                "last_city_active_s": None,
+                "complete_city_active_s": [],
+            },
+        )
         self.record["last_city_active_s"] = None
         self.record["last_city_boost_active_s"] = None
         self.record["pending_transition"] = False  # never infer an unseen process-gap transition
@@ -154,8 +199,12 @@ class ProgressLedger:
     def _validate_summary(self) -> None:
         """The file is our own, but a hand edit or another build can leave a record without a
         field: that must stop start-up with this file's name, not a bare KeyError."""
-        if (not isinstance(self.data, dict) or type(self.data.get("version")) is not int
-                or self.data["version"] != 1 or not isinstance(self.data.get("candidates"), dict)):
+        if (
+            not isinstance(self.data, dict)
+            or type(self.data.get("version")) is not int
+            or self.data["version"] != 1
+            or not isinstance(self.data.get("candidates"), dict)
+        ):
             raise ValueError(f"Invalid progress summary: {self.path}")
         for identity, record in self.data["candidates"].items():
             if not _valid_record(record):
@@ -169,9 +218,14 @@ class ProgressLedger:
         now, wall = self._clock(), self._wall_clock()
         seconds = max(0.0, now - self._at)
         self.record["seconds"][self.category] += seconds
-        bucket = self.record["boosts"].setdefault(self.boost.value, {
-            "active": 0.0, "recovery": 0.0, "completions": 0,
-        })
+        bucket = self.record["boosts"].setdefault(
+            self.boost.value,
+            {
+                "active": 0.0,
+                "recovery": 0.0,
+                "completions": 0,
+            },
+        )
         if self.category in ("active", "recovery"):
             bucket[self.category] += seconds
         self._at, self._wall = now, wall
@@ -183,8 +237,13 @@ class ProgressLedger:
             if category_changed and category in ("manual", "disconnected", "error"):
                 self.record["last_city_active_s"] = None
                 self.record["last_city_boost_active_s"] = None
-            logger.info("Runtime category=%s candidate=%s boost=%s loadout=%s",
-                        self.category, self.identity, self.boost.value, self.record["loadout"])
+            logger.info(
+                "Runtime category=%s candidate=%s boost=%s loadout=%s",
+                self.category,
+                self.identity,
+                self.boost.value,
+                self.record["loadout"],
+            )
         if changed or now - self._saved_at >= _SAVE_INTERVAL_SECONDS:
             self.save()
 
@@ -204,9 +263,14 @@ class ProgressLedger:
         self.record["completions"] += 1
         day = datetime.fromtimestamp(self._wall_clock()).date().isoformat()
         self.record["days"][day] = self.record["days"].get(day, 0) + 1
-        bucket = self.record["boosts"].setdefault(self.boost.value, {
-            "active": 0.0, "recovery": 0.0, "completions": 0,
-        })
+        bucket = self.record["boosts"].setdefault(
+            self.boost.value,
+            {
+                "active": 0.0,
+                "recovery": 0.0,
+                "completions": 0,
+            },
+        )
         bucket["completions"] += 1
         self.save()
         return True
@@ -221,10 +285,16 @@ class ProgressLedger:
             self.record["complete_city_active_s"] = self.record["complete_city_active_s"][-100:]
             start = self.record["last_city_boost_active_s"] or {}
             samples = self.record.setdefault("complete_city_samples", [])
-            samples.append({"active_s": active - previous, "boost_active_s": {
-                name: value - start.get(name, 0.0) for name, value in boosts.items()
-                if value > start.get(name, 0.0)
-            }})
+            samples.append(
+                {
+                    "active_s": active - previous,
+                    "boost_active_s": {
+                        name: value - start.get(name, 0.0)
+                        for name, value in boosts.items()
+                        if value > start.get(name, 0.0)
+                    },
+                }
+            )
             self.record["complete_city_samples"] = samples[-100:]
         self.record["last_city_active_s"] = active
         self.record["last_city_boost_active_s"] = boosts
@@ -239,7 +309,11 @@ class ProgressLedger:
             temporary: str | None = None
             try:
                 with tempfile.NamedTemporaryFile(
-                    mode="w", dir=self.path.parent, delete=False,
+                    mode="w",
+                    dir=self.path.parent,
+                    delete=False,
+                    prefix=f".{self.path.stem}-",
+                    suffix=".tmp",
                 ) as out:
                     temporary = out.name
                     json.dump(self.data, out, sort_keys=True, allow_nan=False)

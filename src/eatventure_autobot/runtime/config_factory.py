@@ -21,8 +21,11 @@ def build_paths_config(project_root: Path | None = None) -> PathsConfig:
                 state = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
             else:
                 state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
-            return PathsConfig(project_root=package, assets_dir=package / "assets",
-                               logs_dir=state / "eatventure-autobot" / "logs")
+            return PathsConfig(
+                project_root=package,
+                assets_dir=package / "assets",
+                logs_dir=state / "eatventure-autobot" / "logs",
+            )
     return PathsConfig(
         project_root=project_root,
         assets_dir=project_root / "assets",
